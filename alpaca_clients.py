@@ -392,8 +392,10 @@ class AlpacaMarketDataClient:
                 # applied on either side of it. Every momentum/volatility
                 # number computed from raw bars across a split boundary is
                 # silently wrong, not just the chart.
+                from alpaca.data.enums import DataFeed
                 request = StockBarsRequest(symbol_or_symbols=symbol, timeframe=timeframe,
-                                          start=start, adjustment=Adjustment.ALL)
+                                          start=start, adjustment=Adjustment.ALL,
+                                          feed=DataFeed.IEX)  # Phase 0: IEX pinned, never account default
             else:
                 request = SimpleNamespace(symbol_or_symbols=symbol, timeframe=timeframe, start=start)
             bars = retry_on_rate_limit(self._stock_client.get_stock_bars, request)
@@ -420,14 +422,20 @@ class AlpacaNewsClient:
     def __init__(self, news_client: Any):
         self._client = apply_default_timeout(news_client)
 
-    def get_recent_headlines(self, symbol_or_theme: str, days: int) -> List[str]:
+    def get_recent_articles(self, symbol_or_theme: str, days: int) -> List[Dict[str, Any]]:
+        """Phase 0 provenance: full article records {headline, url, source,
+        published_at, summary, symbols, fetched_at}, sanitised — never bare
+        headline strings that drop where the claim came from."""
         from datetime import datetime, timedelta, timezone
         from alpaca.data.requests import NewsRequest
+        from evidence import normalize_articles
         start = datetime.now(timezone.utc) - timedelta(days=days)
         request = NewsRequest(symbols=symbol_or_theme, start=start)
         news = retry_on_rate_limit(self._client.get_news, request)
-        articles = news.data.get("news", [])
-        return [a["headline"] if isinstance(a, dict) else a.headline for a in articles]
+        return normalize_articles(news.data.get("news", []))
+
+    def get_recent_headlines(self, symbol_or_theme: str, days: int) -> List[str]:
+        return [a["headline"] for a in self.get_recent_articles(symbol_or_theme, days)]
 
 
 # -----------------------------------------------------------------------------

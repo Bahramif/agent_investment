@@ -45,6 +45,9 @@ class InstrumentSnapshot:
     # News: raw headlines, and their classification
     headlines: List[str] = field(default_factory=list)
     news_status: str = "unknown"             # clean | negative | thesis_break | unknown
+    articles: List[Dict] = field(default_factory=list)   # Phase 0: full provenance records (evidence.py)
+    as_of: Optional[str] = None              # Phase 0: when prices/news were fetched (ISO, UTC)
+    price_feed: str = "iex"                  # Phase 0: IEX pinned + disclosed
 
 
 def rating_from_score(score: float) -> str:

@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
 import rulebook
+from evidence import headline_of, normalize_articles, sanitise_news_text
 from analyst_reasoning import InstrumentSnapshot
 from macro_reasoning import MacroSnapshot
 
@@ -45,6 +46,11 @@ class NewsClient(Protocol):
     def get_recent_headlines(self, symbol_or_theme: str, days: int) -> List[str]:
         """Recent headline TEXT — sentiment is scored from this below, not
         returned pre-scored, so the scoring logic lives in one place."""
+        ...
+
+    def get_recent_articles(self, symbol_or_theme: str, days: int) -> List[Dict]:
+        """Phase 0: full article records with provenance (evidence.py).
+        Optional — clients without it fall back to headline strings."""
         ...
 
 
@@ -113,8 +119,9 @@ def compute_drawdown(prices: List[float]) -> float:
 def snapshot_from_prices(symbol: str, path: str, prices: List[float], quality_score: float, eps: Optional[float] = None,
                          industry: str = "", benchmark: Optional[List[float]] = None,
                          earnings_date: Optional[str] = None, avg_volume: Optional[float] = None,
-                         headlines: Optional[List[str]] = None, news_status: str = "unknown",
-                         analyst: Optional[Tuple[float, str, int]] = None) -> InstrumentSnapshot:
+                         headlines: Optional[List] = None, news_status: str = "unknown",
+                         analyst: Optional[Tuple[float, str, int]] = None,
+                         as_of: Optional[str] = None) -> InstrumentSnapshot:
     """Prices are daily closes up to the moment of the decision, oldest first."""
     last = prices[-1] if prices else None
     earnings_yield = (eps / last) if eps is not None and last else None
@@ -136,8 +143,10 @@ def snapshot_from_prices(symbol: str, path: str, prices: List[float], quality_sc
         history_bars=len(prices),
         avg_dollar_volume=(avg_volume * last) if avg_volume and last else None,
         range_position=compute_valuation_percentile(prices[-rulebook.TRADING_DAYS_PER_YEAR:]),
-        headlines=[str(h)[:200] for h in (headlines or [])[:5]],
+        headlines=[headline_of(h)[:200] for h in (headlines or [])[:5]],
         news_status=news_status,
+        articles=normalize_articles(list(headlines or [])[:5]),
+        as_of=as_of,
     )
 
 
@@ -151,12 +160,15 @@ def build_instrument_snapshot(
     fundamentals for this name."""
     from fundamentals import get_quality_score, get_analyst_forecast, get_factor_inputs
     prices = market_client.get_price_history(symbol, HISTORY_DAYS)
-    headlines = news_client.get_recent_headlines(symbol, days=7)
+    from datetime import datetime, timezone
+    fetch_articles = getattr(news_client, "get_recent_articles", None)
+    headlines = fetch_articles(symbol, days=7) if fetch_articles else news_client.get_recent_headlines(symbol, days=7)
+    as_of = datetime.now(timezone.utc).isoformat()
     inputs = get_factor_inputs(symbol)
     return snapshot_from_prices(
         symbol, path, prices, get_quality_score(symbol, fallback=quality_score), eps=inputs["eps"],
         industry=inputs["industry"], benchmark=benchmark, earnings_date=inputs["earnings_date"],
-        avg_volume=inputs["avg_volume"], headlines=headlines,
+        avg_volume=inputs["avg_volume"], headlines=headlines, as_of=as_of,
         analyst=get_analyst_forecast(symbol, current_price=prices[-1] if prices else None))
 
 
@@ -166,7 +178,7 @@ def build_macro_from_snapshots(theme: str, snapshots: Sequence[InstrumentSnapsho
     headlines: List[str] = []
     for s in sorted(snapshots, key=lambda x: -len(x.headlines)):
         if s.headlines:
-            headlines.append(f"{s.name}: {s.headlines[0]}")
+            headlines.append(sanitise_news_text(f"{s.name}: {s.headlines[0]}"))
     return MacroSnapshot(
         theme=theme,
         momentum_1m=statistics.median(s.momentum_1m for s in snapshots) if snapshots else 0.0,
@@ -188,7 +200,7 @@ def build_macro_snapshot(
         prices = market_client.get_price_history(symbol, lookback_days)
         momenta.append(compute_momentum(prices))
         valuations.append(compute_valuation_percentile(prices))
-        headlines += [f"{symbol}: {h}" for h in news_client.get_recent_headlines(symbol, days=7)[:1]]
+        headlines += [sanitise_news_text(f"{symbol}: {h}") for h in news_client.get_recent_headlines(symbol, days=7)[:1]]
     return MacroSnapshot(
         theme=theme,
         momentum_1m=sum(momenta) / len(momenta) if momenta else 0.0,
