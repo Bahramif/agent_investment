@@ -78,7 +78,8 @@ import rulebook
 from evidence import (article_line, citation_of, corroboration, headline_of,
                       journal_entry, match_citation, needs_approval, normalize_articles)
 
-DECIDE_MODEL = "claude-opus-5"      # it can trigger real trades, so the strong tier: llm.py gives it a bigger thinking budget
+import llm as _llm
+DECIDE_MODEL = _llm.model_for_task("thesis_break_judge")   # high tier: it can trigger real trades
 MAX_HEADLINES_PER_SYMBOL = 5
 WATCH_HEADLINES_PER_SYMBOL = 3
 MAX_WATCHED_SHOWN = 40        # non-held names put in front of the model, most newsworthy first
@@ -543,15 +544,17 @@ def _pct(x: Optional[float]) -> str:
 
 def call_claude(client: Any, prompt: str, model: str = DECIDE_MODEL, tool: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     tool = tool or JUDGE_TOOL
-    response = client.messages.create(
-        model=model, max_tokens=4000, temperature=0, tools=[tool],
+    task = "sector_judge" if tool["name"] == "judge_sector_news" else "thesis_break_judge"
+    response = _llm.create_with_fallback(
+        client, task, max_tokens=4000, temperature=0, tools=[tool],
         tool_choice={"type": "tool", "name": tool["name"]},
         messages=[{"role": "user", "content": prompt}])
     if getattr(response, "stop_reason", None) == "refusal":
         raise ValueError("model declined the request (stop_reason=refusal)")
     for block in response.content:
         if block.type == "tool_use" and block.name == tool["name"]:
-            return {**dict(block.input), "_model": str(getattr(response, "model", "") or model)}
+            return {**dict(block.input), "_model": str(getattr(response, "model", "") or model),
+                    "_tier": str(getattr(response, "_tier", "") or _llm.tier_for_task(task))}
     raise ValueError(f"the model did not return the expected {tool['name']} tool call")
 
 
@@ -688,7 +691,8 @@ def review_from_verdicts(verdicts: Dict[str, Dict[str, Any]], cfg: ProactiveConf
             "citations": {s: verdicts[s].get("citation") for s in shown if verdicts[s].get("citation")},
             "urgency": "high" if exits else "low",
             "reason": " ".join(f"{s}: {verdicts[s]['reason']}" for s in shown)[:1000], "key_symbols": sells,
-            "exit_symbols": exits, "model": next((verdicts[s].get("model") for s in shown if verdicts[s].get("model")), "")}
+            "exit_symbols": exits, "tier": "high",
+            "model": next((verdicts[s].get("model") for s in shown if verdicts[s].get("model")), "")}
 
 
 def fallback_review(why: str) -> Dict[str, Any]:
@@ -923,7 +927,8 @@ def _journal_for(review, symbols, rows_by_sym, action) -> List[Dict[str, Any]]:
                 confidence=(review.get("confidences") or {}).get(sym),
                 sizing_rationale=f"full exit of {row.get('weight', 0):.1%} position" if row.get("weight") else "",
                 rejected_alternatives=["hold"] if action == "sell" else ["sell immediately"],
-                source="claude" if cite else "rules"))
+                source="claude" if cite else "rules",
+                model=review.get("model", ""), tier=review.get("tier", "high")))
         except ValueError as e:
             print(f"[proactive_recal] journal entry refused for {sym}: {e}")
     return out
@@ -1138,7 +1143,7 @@ if __name__ == "__main__":
     down = FakeClient(error=TimeoutError("slow"))
     d, log = deps(news=FRAUD, client=down)
     assert [r.source for r in run_proactive_check([pf(id="a"), pf(id="b"), pf(id="c")], cfg, d, NOW)] == ["fallback"] * 3
-    assert len(down.calls) == 1, "an outage is waited out once, not once per portfolio"
+    assert len(down.calls) == 2, "high tier + medium fallback, waited out once, not once per portfolio"
     print("✓ one call for three portfolios; reused later the same day; new headlines re-judged; outage waited out once")
 
     print("TEST 6: THE STOP: below cost and behind its sector by stop_sigma_mult sigmas, the same rule for every stock")

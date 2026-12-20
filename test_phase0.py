@@ -155,4 +155,40 @@ import inspect
 assert inspect.signature(portfolio_store.record_proactive_check).parameters["keep"].default >= 200
 ok("item 6 scheduler-as-code + cost docs present; missed run flags; journal cap raised from 30")
 
+# --- Item 7: model routing --------------------------------------------------
+import llm
+assert llm.tier_for_task("headline_screening") == "fast"
+assert llm.tier_for_task("desk_scoring") == "medium"
+assert llm.tier_for_task("thesis_break_judge") == "high"
+assert llm.tier_for_task("post_mortem") == "high"
+assert llm.model_for_task("thesis_break_judge") == "claude-opus-5"
+assert llm.model_for_task("desk_scoring") == "claude-sonnet-5"
+assert llm.resolved_model_for_task("thesis_break_judge") == "gemini-3.1-pro-preview"
+assert llm.resolved_model_for_task("headline_screening") == "gemini-3.8-flash"
+os.environ["MERIDIAN_GEMINI_STRONG"] = "gemini-custom-strong"
+assert llm.resolved_model_for_task("thesis_break_judge") == "gemini-custom-strong"
+del os.environ["MERIDIAN_GEMINI_STRONG"]
+
+class FlakyHigh:
+    def __init__(self): self.calls, self.messages = [], self
+    def create(self, **kw):
+        self.calls.append(kw)
+        assert kw["temperature"] == 0
+        if "opus" in kw["model"]:
+            raise TimeoutError("high tier timed out")
+        return NS(stop_reason="tool_use", model="gemini-3.8-flash",
+                  usage=NS(input_tokens=10, output_tokens=5, thinking_tokens=2),
+                  content=[NS(type="tool_use", name="t", input={})])
+
+flaky = FlakyHigh()
+resp = llm.create_with_fallback(flaky, "thesis_break_judge", max_tokens=100,
+                                messages=[{"role": "user", "content": "x"}])
+assert [c["model"] for c in flaky.calls] == ["claude-opus-5", "claude-sonnet-5"], flaky.calls
+assert resp._tier == "medium(fallback)"
+assert llm.usage_summary()["medium(fallback)"]["input_tokens"] >= 10
+je = journal_entry(action="sell", symbol="AAA", thesis="t", citations=[a], source="claude",
+                   model="gemini-3.1-pro-preview", tier="high")
+assert je["model"] == "gemini-3.1-pro-preview" and je["tier"] == "high"
+ok("item 7 model routing: tiers per task, high->medium fallback, journal model/tier, usage accounting")
+
 print("\nAll Phase 0 acceptance tests passed.")

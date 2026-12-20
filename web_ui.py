@@ -688,7 +688,7 @@ def ask_claude(question: str, context: Dict[str, Any]) -> str:
     try:
         client = _claude_client()
         response = client.messages.create(
-            model="claude-sonnet-5",
+            model=llm.model_for_task("chat"),
             max_tokens=500,
             temperature=0.7,   # chat only — decision calls are temperature 0 (Phase 0)
             system=system_context,

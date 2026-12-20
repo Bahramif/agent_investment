@@ -182,7 +182,8 @@ def journal_entry(*, action: str, symbol: Optional[str] = None, thesis: str = ""
                   predicted_outcome: str = "", horizon_days: Optional[int] = None,
                   confidence: Optional[float] = None, sizing_rationale: str = "",
                   rejected_alternatives: Optional[Sequence[str]] = None,
-                  source: str = "rules", at: Optional[datetime] = None) -> Dict[str, Any]:
+                  source: str = "rules", model: str = "", tier: str = "",
+                  at: Optional[datetime] = None) -> Dict[str, Any]:
     """The Phase 1 grading record, written from Phase 0 onward so the
     learning system has data. News-driven decisions MUST cite a source."""
     cites = [citation_of(c) if isinstance(c, dict) else {"headline": sanitise_news_text(c),
@@ -199,6 +200,7 @@ def journal_entry(*, action: str, symbol: Optional[str] = None, thesis: str = ""
         "sizing_rationale": str(sizing_rationale)[:500],
         "rejected_alternatives": [str(r)[:300] for r in (rejected_alternatives or [])],
         "source": source, "price_feed": PRICE_FEED,
+        "model": str(model)[:80], "tier": str(tier)[:30],   # Phase 1 grades by model/tier
     }
 
 

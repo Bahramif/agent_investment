@@ -51,7 +51,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import rulebook
 
-REVIEW_MODEL = "claude-opus-5"   # mapped to the strong Gemini tier by llm.py
+import llm as _llm
+REVIEW_MODEL = _llm.model_for_task("recalibration_review")   # high tier
 HORIZONS = (1, 5, 20)            # trading days after the decision
 
 
@@ -221,8 +222,8 @@ def review_plan(portfolio: Dict[str, Any], plan: Sequence[Dict[str, Any]], weigh
         out["source"] = "checks"
         return out
     try:
-        response = client.messages.create(
-            model=REVIEW_MODEL, max_tokens=3000, temperature=0, tools=[REVIEW_TOOL],
+        response = _llm.create_with_fallback(
+            client, "recalibration_review", max_tokens=3000, temperature=0, tools=[REVIEW_TOOL],
             tool_choice={"type": "tool", "name": "review_trades"},
             messages=[{"role": "user", "content": build_review_prompt(portfolio, plan, weights, notes, headlines,
                                                                       trigger, reason, track_record)}])

@@ -49,6 +49,7 @@ from macro_reasoning import (
     reason_strategic_view as _fallback_strategic,
     reason_tactical_view as _fallback_tactical,
 )
+import llm as _llm
 import rulebook
 from analyst_reasoning import (
     InstrumentSnapshot,
@@ -134,14 +135,20 @@ def _call_claude(client: Any, model: str, prompt: str, tool: Optional[dict] = No
     scoring forced the model to answer with a theme view (no `scores`) and
     every desk silently fell back to the heuristic for every instrument."""
     tool = tool or ASSESS_THEME_TOOL
-    response = client.messages.create(
-        model=model,
-        max_tokens=max_tokens,
-        temperature=0,
-        tools=[tool],
-        tool_choice={"type": "tool", "name": tool["name"]},
-        messages=[{"role": "user", "content": prompt}],
-    )
+    try:
+        response = client.messages.create(model=model, max_tokens=max_tokens, temperature=0,
+            tools=[tool], tool_choice={"type": "tool", "name": tool["name"]},
+            messages=[{"role": "user", "content": prompt}])
+    except Exception:
+        if "opus" not in model.lower():
+            raise
+        print("[claude_reasoning] high-tier call failed; falling back to medium tier")
+        response = client.messages.create(model=_llm.model_for_task("desk_scoring"),
+            max_tokens=max_tokens, temperature=0, tools=[tool],
+            tool_choice={"type": "tool", "name": tool["name"]},
+            messages=[{"role": "user", "content": prompt}])
+    _llm.record_usage("high" if "opus" in model.lower() else "medium" if "sonnet" in model.lower() else "fast",
+                      str(getattr(response, "model", "") or model), getattr(response, "usage", None))
     for block in response.content:
         if block.type == "tool_use" and block.name == tool["name"]:
             return block.input
@@ -161,7 +168,7 @@ def _view_from_tool_output(output: dict, half_life_days: float, max_age_days: fl
 def reason_strategic_view_claude(snap: MacroSnapshot, client: Any = None) -> HorizonView:
     client = client or _client()
     try:
-        output = _call_claude(client, "claude-opus-5", _prompt_for(snap, "strategic"))
+        output = _call_claude(client, _llm.model_for_task("strategic_view"), _prompt_for(snap, "strategic"))
         return _view_from_tool_output(output, half_life_days=365, max_age_days=180, scale=STRATEGIC_VIEW_SCALE)
     except Exception as e:
         # Never let a model/network hiccup take down the pipeline — fall back
@@ -173,7 +180,7 @@ def reason_strategic_view_claude(snap: MacroSnapshot, client: Any = None) -> Hor
 def reason_tactical_view_claude(snap: MacroSnapshot, client: Any = None) -> HorizonView:
     client = client or _client()
     try:
-        output = _call_claude(client, "claude-haiku-4-5@20251001", _prompt_for(snap, "tactical"))
+        output = _call_claude(client, _llm.model_for_task("tactical_view"), _prompt_for(snap, "tactical"))
         return _view_from_tool_output(output, half_life_days=14, max_age_days=21, scale=TACTICAL_VIEW_SCALE)
     except Exception as e:
         print(f"[claude_reasoning] tactical call failed for {snap.theme}: {e} — using fallback")
@@ -302,7 +309,7 @@ def _score_batch(snapshots: List[InstrumentSnapshot], client: Any) -> dict:
     comparable with others from the same call. Anything else leaves that name out."""
     by_name = {s.name: s for s in snapshots}
     try:
-        output = _call_claude(client, "claude-haiku-4-5@20251001", _desk_prompt(snapshots),
+        output = _call_claude(client, _llm.model_for_task("desk_scoring"), _desk_prompt(snapshots),
                               tool=SCORE_INSTRUMENTS_TOOL, max_tokens=150 * len(snapshots) + 500)
     except Exception as e:
         print(f"[claude_reasoning] desk scoring call failed: {e}: this batch gets no model read")
@@ -349,7 +356,7 @@ def reason_desk_convictions_claude(
     for s in snapshots:
         entry = reads.get(s.name) or {}
         verdict = entry.get("news_verdict")
-        if verdict == "thesis_break" and not match_citation(entry.get("citation"), s.articles):
+        if verdict == "thesis_break" and not match_citation(entry.get("citation"), s.articles or [{"headline": h} for h in s.headlines]):
             print(f"[claude_reasoning] {s.name}: thesis_break without a matching citation — discarded")
             verdict = None
         if verdict in NEWS_STATUS:
@@ -477,7 +484,7 @@ if __name__ == "__main__":
                                   volatility=0.02, momentum_12_1=mom, earnings_yield=0.05, headlines=[f"{name} news"])
     def _entry(name, conviction, verdict="neutral"):
         return {"name": name, "conviction": conviction, "rationale": f"{name} why", "key_risk": "k", "rating": "Buy",
-                "expected_return": 0.05, "news_verdict": verdict}
+                "expected_return": 0.05, "news_verdict": verdict, "citation": f"{name} news"}
     desk = [_snap("AAA"), _snap("BBB")]
     fake_desk = FakeAnthropicClient(canned_input={"scores": [_entry("AAA", 0.85), _entry("BBB", 0.4, "negative")]})
     signals = reason_desk_convictions_claude(desk, client=fake_desk)

@@ -152,8 +152,9 @@ def build_reflection_prompt(day: date, today: List[Dict[str, Any]], history: Lis
 
 
 def call_claude(client: Any, prompt: str, model: str = PLAYBOOK_MODEL) -> Dict[str, Any]:
-    response = client.messages.create(
-        model=model, max_tokens=2000, temperature=0, tools=[PROPOSE_LESSONS_TOOL],
+    import llm as _llm
+    response = _llm.create_with_fallback(
+        client, "daytrade_reflection", max_tokens=2000, temperature=0, tools=[PROPOSE_LESSONS_TOOL],
         tool_choice={"type": "tool", "name": "propose_lessons"},
         messages=[{"role": "user", "content": prompt}])
     for block in response.content:
