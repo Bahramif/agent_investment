@@ -211,7 +211,7 @@ def build_prompt(candidates: Sequence[Candidate], market: Dict[str, Dict[str, fl
 
 def call_claude(client: Any, prompt: str, model: str = PLAYBOOK_MODEL) -> Dict[str, Any]:
     response = client.messages.create(
-        model=model, max_tokens=900, tools=[SET_PLAYBOOK_TOOL],
+        model=model, max_tokens=900, temperature=0, tools=[SET_PLAYBOOK_TOOL],
         tool_choice={"type": "tool", "name": "set_playbook"},
         messages=[{"role": "user", "content": prompt}])
     for block in response.content:

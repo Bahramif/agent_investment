@@ -544,7 +544,7 @@ def _pct(x: Optional[float]) -> str:
 def call_claude(client: Any, prompt: str, model: str = DECIDE_MODEL, tool: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     tool = tool or JUDGE_TOOL
     response = client.messages.create(
-        model=model, max_tokens=4000, tools=[tool],
+        model=model, max_tokens=4000, temperature=0, tools=[tool],
         tool_choice={"type": "tool", "name": tool["name"]},
         messages=[{"role": "user", "content": prompt}])
     if getattr(response, "stop_reason", None) == "refusal":

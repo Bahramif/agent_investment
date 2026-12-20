@@ -139,7 +139,9 @@ class GeminiClaudeShim:
 
     def create(self, *, model: str, max_tokens: int, messages: List[Dict[str, Any]],
                tools: Optional[List[Dict[str, Any]]] = None, tool_choice: Optional[Dict[str, Any]] = None,
-               system: Any = None, **_ignored: Any) -> Any:
+               system: Any = None, temperature: float = 0.0, **_ignored: Any) -> Any:
+        # Phase 0: deterministic decisions — temperature 0 unless a caller
+        # explicitly overrides (chat is the only intended exception).
         from google.genai import types
 
         gmodel = gemini_model_for(model)
@@ -148,6 +150,7 @@ class GeminiClaudeShim:
                                   parts=[types.Part(text=_text_of(m.get("content")))])
                     for m in messages if m.get("role") in ("user", "assistant")]
         cfg: Dict[str, Any] = {
+            "temperature": float(temperature),
             # thinking draws from the same output budget; never ask past the model's limit (400 otherwise)
             "max_output_tokens": min(int(max_tokens) + budget, MAX_OUTPUT_TOKENS - 1),
             "thinking_config": types.ThinkingConfig(thinking_budget=budget, include_thoughts=False),

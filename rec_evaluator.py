@@ -219,7 +219,7 @@ def review_plan(portfolio: Dict[str, Any], plan: Sequence[Dict[str, Any]], weigh
         return out
     try:
         response = client.messages.create(
-            model=REVIEW_MODEL, max_tokens=3000, tools=[REVIEW_TOOL],
+            model=REVIEW_MODEL, max_tokens=3000, temperature=0, tools=[REVIEW_TOOL],
             tool_choice={"type": "tool", "name": "review_trades"},
             messages=[{"role": "user", "content": build_review_prompt(portfolio, plan, weights, notes, headlines,
                                                                       trigger, reason, track_record)}])

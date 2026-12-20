@@ -137,6 +137,7 @@ def _call_claude(client: Any, model: str, prompt: str, tool: Optional[dict] = No
     response = client.messages.create(
         model=model,
         max_tokens=max_tokens,
+        temperature=0,
         tools=[tool],
         tool_choice={"type": "tool", "name": tool["name"]},
         messages=[{"role": "user", "content": prompt}],
