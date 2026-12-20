@@ -1127,7 +1127,8 @@ ABOUT_PAGE = """
       much of the budget each one gets — then places real orders in a real (paper) brokerage
       account and tracks the result against the S&amp;P 500 over time. Every request runs the
       full pipeline fresh against live data; nothing shown is cached, backtested, or
-      pre-computed unless explicitly labeled as historical.</p>
+      pre-computed unless explicitly labeled as historical. Paper trading only — never real
+      money, and not investment advice.</p>
 
     <div class="toc">
       <a href="#highlevel">1. High-level architecture</a>
@@ -1142,14 +1143,23 @@ ABOUT_PAGE = """
       <a href="#execution">9. Execution</a>
       <a href="#tracking">10. Ongoing tracking</a>
       <a href="#daytrading">11. Day trading</a>
+      <a href="#learning">12. Learning loop</a>
     </div>
 
     <h2 id="highlevel">1. High-level architecture</h2>
     <p>Meridian is built as a LangGraph state machine — a directed graph of small, independent
       steps ("nodes") that each read some state and hand back an update, rather than one large
-      function. Every node's logic is deterministic and independently testable; the two that
-      call an LLM (scoring and sector-level strategy) can be swapped between a real Claude call
-      and a transparent arithmetic fallback without changing anything else in the graph.</p>
+      function. Every node's logic is deterministic and independently testable; the ones that
+      call an LLM can fall back to transparent arithmetic without changing anything else in the
+      graph.</p>
+    <p><b>Models.</b> The runtime model provider is Gemini on Vertex AI, routed by task
+      difficulty in one place (<code>llm.py</code>): fast tasks (headline screening, tactical
+      view) and medium tasks (desk scoring, sector judge, chat) use
+      <code>gemini-3.8-flash</code>; high-stakes tasks (thesis-breaking judge, recalibration
+      review, approval recommendations, strategic view, day-trading playbook/reflection,
+      post-mortems) use <code>gemini-4-neon</code>, falling back to the medium tier on error so
+      a decision is never silently skipped. Decision calls run at temperature 0, and every
+      journal entry records the model and tier that produced it.</p>
     <div class="stage-flow">
       <ol>
         <li><b>Data ingestion</b> — a year of real prices, news, fundamentals, and analyst
@@ -1166,6 +1176,8 @@ ABOUT_PAGE = """
           orders placed on Alpaca's paper trading API</li>
         <li><b>Ongoing tracking</b> — an independent ledger reconstructs the portfolio's real
           performance over time and compares it to a real SPY buy-and-hold</li>
+        <li><b>Learning loop</b> — every decision is journaled as a falsifiable prediction and
+          graded later against SPY and an equal-weight benchmark (see §12)</li>
       </ol>
     </div>
     <p>Stages 1-3 fan out and run in parallel per asset class/sector, then converge before
@@ -1272,8 +1284,9 @@ ABOUT_PAGE = """
       on a genuine LangGraph <code>interrupt()</code>, expecting a human response of
       <code>re_affirm</code>, <code>revise</code>, or <code>override</code>. This web app has no
       code path that supplies or resumes that response &mdash; so on the rare run where this
-      branch actually fires, the request would simply run until its 300-second timeout rather
-      than surfacing a prompt to approve or override.</div>
+      branch actually fires, the request would simply run until its 900-second timeout rather
+      than surfacing a prompt to approve or override. (This is separate from the Phase 0
+      approval queue in §10, which does surface thesis-breaking sells for approval.)</div>
 
     <h2 id="inputs">2. What you control</h2>
     <p>Four inputs on the Home tab shape everything downstream:</p>
@@ -1300,7 +1313,14 @@ ABOUT_PAGE = """
             Alpaca price bars. The latest month is skipped because returns over about a month
             tend to reverse.</li>
           <li><b>Volatility and beta</b> — daily volatility and beta to SPY over up to a year</li>
-          <li><b>News</b> — the last 7 days of real headlines from Alpaca News, read by the LLM</li>
+          <li><b>News</b> — the last 7 days of real headlines from Alpaca News, read by the LLM,
+            carried with provenance (headline, URL, source, published time) end to end.
+            Instruction-like text in headlines is stripped before any model sees it.</li>
+          <li><b>Corroboration sources</b> — for held/triggered names, SEC EDGAR material
+            filings (8-K/10-Q/10-K, insider and ownership filings; routine registrations are
+            excluded so they can't manufacture confirmation) and GDELT news, whose publisher
+            domain counts as a distinct source. Both are rate-limited and failure-isolated: a
+            dead source degrades to "single source", never breaks a run.</li>
         </ul>
       </div>
       <div>
@@ -1315,9 +1335,10 @@ ABOUT_PAGE = """
       </div>
     </div>
     <p>Each sector's read for the strategist in §5 comes from all its stocks.</p>
-    <div class="callout">Prices come from Alpaca's free IEX feed, not the full consolidated
-      SIP tape — quotes can differ by a few cents (occasionally more for thinly-traded names)
-      from a source using the full tape.</div>
+    <div class="callout">Prices come from Alpaca's free IEX feed — pinned in code, not the
+      full consolidated SIP tape — and are shown with their as-of time and feed label. Quotes
+      can differ by a few cents (occasionally more for thinly-traded names) from a source using
+      the full tape. A missing quote reads "unknown/stale", never silently the entry price.</div>
 
     <h2 id="scoring">4. Per-stock scoring</h2>
     <p>Every rule for long-term portfolios lives in one place (<code>rulebook.py</code>, set in the
@@ -1330,8 +1351,16 @@ ABOUT_PAGE = """
         Its scores are converted to ranks within each call, since raw scores aren't comparable
         between calls. If the model is unavailable its weight goes to the other factors and a
         stock's news counts as unknown.</li>
-      <li><b>No dip buying</b> — a recent fall earns no extra credit. The backtest didn't support it,
-        so that setting is off.</li>
+      <li><b>No dip credit in the score</b> — a recent fall earns no extra credit in this
+        ranking (<code>pullback_weight</code> is 0; the backtest didn't support it). Dip buying
+        exists as a separate, gated scanner in the scheduled runs — see §10 — and its decisions
+        are journaled and graded so live evidence, not the backtest alone, decides whether it
+        earns a weight.</li>
+      <li><b>Evidence rules</b> — a news-driven verdict must cite a headline the model was
+        actually shown; an unsourced verdict is discarded, not traded. A thesis-breaking sell
+        needs corroboration (a second independent source, or price/volume confirmation);
+        a single uncorroborated headline becomes a hold-pending-corroboration record, never
+        a trade.</li>
       <li><b>Who can't be held</b> — a stock with under a year of trading history, under $10M of
         average daily dollar volume, or news the model judges thesis-breaking. The same test for
         every stock.</li>
@@ -1378,7 +1407,7 @@ ABOUT_PAGE = """
       argued with or reasoned around by either scoring path.</p>
 
     <h2 id="execution">9. Execution</h2>
-    <p>"Launch as New Portfolio" is the only action that places real orders. Each selected name
+    <p>Orders are placed on Alpaca's PAPER trading API only — never real money. Each selected name
       gets a real whole-share market order on Alpaca's PAPER trading API (never real money),
       tagged with a stable idempotency key so retrying a failed page load never double-buys.
       Orders are polled for their real fill price and quantity — including correctly handling a
@@ -1418,6 +1447,33 @@ ABOUT_PAGE = """
         list and dropdown (it stays reachable by direct link, just no longer part of ongoing
         tracking)</li>
     </ul>
+    <h3>Scheduled runs, approvals, dip scanner, cash sweep</h3>
+    <ul>
+      <li><b>Schedule (weekdays, ET)</b> — 12:30pm proactive news check + dip scan; 3:45pm
+        recalibration (near-close, still tradeable) with journal grading and cash sweep
+        piggybacking the same run. No extra schedulers: cost is capped (CA$25/month budget
+        alerts, Cloud Run scales to zero). A missed run is flagged on <code>/health</code>.</li>
+      <li><b>Approval queue</b> — routine trades are autonomous, but thesis-breaking sells and
+        any single trade over 10% of portfolio value wait for Frank's approval in the UI
+        before executing.</li>
+      <li><b>Dip-buying scanner</b> (rides the 12:30 check) — buys quality names falling in a
+        broad selloff, not names falling on their own news. Gates: SPY down at least 1% on the
+        day; the stock down at least 3% AND at least 2 of its own daily sigmas; quality at or
+        above the 70th percentile; long-term trend intact. Thesis-breaking news is an absolute
+        veto; a single alarming uncorroborated headline is a pass pending corroboration; a
+        crash far beyond the market's move is treated as idiosyncratic and passed. Caps: 8%
+        max position, 3 dip buys per run, 5-day cooldown per name; anything over the 10%
+        approval weight goes to Frank instead of executing. Every triggered candidate —
+        buy, pass, veto, awaiting approval — is journaled and graded.</li>
+      <li><b>Idle-cash sweep</b> — cash above a 5% dip-deployment reserve is swept into the
+        T-bill ETF SGOV (BIL is the approved alternative), $500 minimum per sweep, capped at
+        60% of portfolio value; dip buys deploy swept cash first. An unknown SGOV price holds
+        the sweep — no trade on a guessed price.</li>
+    </ul>
+    <div class="honest">Honest limitation: dip buys that exceed the approval weight are
+      journaled as awaiting approval, but there is no approve-button UI for them yet — the
+      existing approval UI covers news-watch exits. Within-limits dip buys execute
+      automatically on the paper account.</div>
 
     <h2 id="daytrading">11. Day trading</h2>
     <p>A separate capability from everything above: a long-only intraday engine on US equities
@@ -1433,7 +1489,7 @@ ABOUT_PAGE = """
         from cash (never margin), caps risk at ~1% of the sleeve per trade, and vetoes it if any
         limit is hit. Each entry is a <i>bracket order</i>, so its stop and target rest at the
         broker even if the runner crashes.</li>
-      <li><b>Claude's one job</b> is a once-a-day pre-market playbook: risk on/off, a smaller risk
+      <li><b>The model's one job</b> (high tier) is a once-a-day pre-market playbook: risk on/off, a smaller risk
         multiplier, which strategies to allow, which names to watch. It can <i>only restrict</i> —
         its answer is clamped in code — so a bad or manipulated answer can make the system trade
         less, never more.</li>
@@ -1446,6 +1502,33 @@ ABOUT_PAGE = """
         before any infrastructure runs.</li>
       <li><b>Is the LLM step earning its keep?</b> Each day the runner also simulates the same
         engine with no playbook; the tab compares the two.</li>
+    </ul>
+    <p>Currently the day-trading scheduler is paused; it resumes only after a clean week of
+      the long-term runs, on Frank's go-ahead.</p>
+
+    <h2 id="learning">12. Learning loop</h2>
+    <p>Every decision — buy, sell, hold, veto, pass, approval — is written to a decision
+      journal as a falsifiable prediction: thesis, citations, scores/features, predicted
+      outcome, horizon, confidence, sizing rationale, rejected alternatives, entry and
+      benchmark prices, model and tier. The <a href="/learning">Learning tab</a> shows the
+      journal, calibration, and the latest weekly post-mortem.</p>
+    <ul>
+      <li><b>Grading</b> — each decision is graded at T+1/5/20/60 trading days against SPY and
+        an equal-weight benchmark. Holds, vetoes and passes are graded too: not trading has a
+        counterfactual, and a system that only grades its trades learns to trade.</li>
+      <li><b>Calibration</b> — reliability bins and Brier score, broken down by model, tier and
+        action, so "90% confident" can be checked against how often it was right.</li>
+      <li><b>Mistake taxonomy</b> — graded misses are classified by a 9-class rule-based
+        taxonomy (rules, not a model, so the classification itself is auditable).</li>
+      <li><b>Weekly post-mortem</b> — generated Fridays on the high model tier from the computed
+        numbers only, with a template fallback.</li>
+      <li><b>Memory (Tier A)</b> — the most relevant past graded decisions, with outcomes and
+        lessons, are retrieved into future prompts. This is the only learning that reaches a
+        live decision automatically.</li>
+      <li><b>Guardrails</b> — parameter changes need at least 30 graded samples, shadow
+        evaluation against graded history, and Frank's approval; policy changes are proposals
+        for Frank, never self-approved. There is no apply path in the learning module and no
+        online fine-tuning — nothing trains or updates model weights.</li>
     </ul>
   </div>
 </body>
