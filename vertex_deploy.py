@@ -426,7 +426,7 @@ _EXTRA_PACKAGES = [
     "macro_reasoning.py",     # MacroSnapshot + heuristic reasoning (strategist's fallback path)
     "analyst_reasoning.py",   # InstrumentSnapshot + heuristic scoring (analysts' fallback path)
     "claude_reasoning.py",    # LLM-backed reasoning for both strategist and analysts
-    "llm.py",                 # provider switch: Gemini (default) behind the Anthropic call shape
+    "llm.py", "evidence.py",                 # provider switch: Gemini (default) behind the Anthropic call shape
     "data_ingestion.py",      # turns market/news data into snapshots
     "alpaca_clients.py",      # real broker/market-data clients (equities+crypto; no forex yet)
     "execution_workflow.py",  # order-delta + saga logic; the actual Temporal worker deploys

@@ -101,6 +101,7 @@ def ok(msg): print(f"✓ {msg}")
 if __name__ == "__main__":
     alpaca_trading_client.TradingClient = FakeTradingClient
     web_ui._live_prices = lambda syms: {s: 12.0 for s in syms}
+    web_ui._live_quotes = lambda syms: {s: {"price": 12.0, "as_of": "2026-01-01T16:00:00+00:00", "feed": "iex"} for s in syms}
     web_ui._live_quotes = lambda syms: {s: {"price": 12.0, "as_of": "2026-01-01T16:00:00+00:00",
                                             "feed": "iex"} for s in syms}
     harness.simulate.fetch_price_series = lambda *a, **k: {}
