@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 # job -> (hour ET, minute ET) it is expected to have run by, weekdays
 EXPECTED = {
-    "meridian-daily-recalibrate": (16, 15),
+    "meridian-daily-recalibrate": (15, 45),
     "meridian-proactive-recal": (12, 30),
 }
 GRACE_HOURS = 26          # a weekday run is "missed" if none finished in this window

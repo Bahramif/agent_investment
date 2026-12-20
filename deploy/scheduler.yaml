@@ -8,7 +8,7 @@ location: us-central1
 service: meridian-web-ui
 jobs:
   - name: meridian-daily-recalibrate
-    schedule: "15 16 * * 1-5"  # 16:15 ET end-of-day (Frank, Dec 20 2026)
+    schedule: "45 15 * * 1-5"  # 15:45 ET near-close, still tradeable (Frank, Dec 20 2026)
     uri_path: /portfolios/recalibrate_due
     token_header: X-Recalibrate-Token   # value from Secret Manager: recalibrate-token
   - name: meridian-proactive-recal

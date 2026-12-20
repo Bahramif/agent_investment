@@ -3590,9 +3590,9 @@ def recalibrate_due_route():
     _log_run("meridian-daily-recalibrate", "started")
     due = portfolio_store.list_due_portfolios()
     results = []
-    # Scheduled weekdays 16:15 ET (deploy/scheduler.yaml) — NOTE: recalibration
-    # only trades while the market is open, so see the follow-up PR discussion.
-    # With the market closed nothing trades and the portfolio stays due for the next run.
+    # Scheduled weekdays 15:45 ET (deploy/scheduler.yaml): near-close prices
+    # while the market is still open — recalibration refuses to trade after
+    # the close, so this must stay before 16:00 ET.
     for p in due:
         try:
             r = recalibrate_portfolio(p["id"], trigger="scheduled")

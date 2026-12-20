@@ -78,7 +78,7 @@ billing account is CAD — at 50/80/100%, spend then $4.75).
    responds (`/healthz` is intercepted by Google's frontend on run.app).
 2. Recreate/verify scheduler jobs from `deploy/scheduler.yaml`
    (`deploy/setup_scheduler.sh`, created paused). Cadence: daily
-   recalibrate weekdays 16:15 ET, proactive news check weekdays
+   recalibrate weekdays 15:45 ET, proactive news check weekdays
    12:30 ET, daytrade open weekdays 09:25 ET (resume last).
 3. Resume `meridian-daily-recalibrate`; watch the first run end to end
    (run log via `/health`, decision journal, billing).
