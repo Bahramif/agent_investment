@@ -14,7 +14,7 @@ create_http() {  # name schedule path
     --headers "X-Recalibrate-Token=${RECALIBRATE_TOKEN}" || true
   gcloud scheduler jobs pause "$1" --project "$PROJECT" --location "$LOCATION" || true
 }
-create_http meridian-daily-recalibrate "30 10 * * 1-5" /portfolios/recalibrate_due
+create_http meridian-daily-recalibrate "45 15 * * 1-5" /portfolios/recalibrate_due
 create_http meridian-proactive-recal   "30 12 * * 1-5" /portfolios/proactive_check
 echo "Created PAUSED. Resume one at a time per README redeploy runbook."
 echo "Daytrade job (meridian-daytrade-open) is a Cloud Run Job trigger; resume it last."

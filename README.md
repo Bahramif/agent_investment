@@ -12,7 +12,8 @@ so it can be graded later (the learning system builds on this in Phase 1+).
 
 - `web_ui.py` — Flask app: portfolio pages, launch/recalibrate/close,
   scheduled endpoints (`/portfolios/recalibrate_due`,
-  `/portfolios/proactive_check`), approval flow, `/healthz`.
+  `/portfolios/proactive_check`), approval flow, `/health` (alias `/healthz`; Google's
+  frontend intercepts `/healthz` on run.app, so use `/health`).
 - `proactive_recal.py` — mid-day news watch: evidence, model verdicts,
   corroboration + approval gate, stops, decision journal entries.
 - `evidence.py` — provenance (article records), news sanitisation,
@@ -56,20 +57,35 @@ python proactive_recal.py   # module self-tests
 Prerequisites: Phase 0 acceptance tests pass; secrets present in Secret
 Manager (`recalibrate-token`, `daytrade-token`, Alpaca paper keys, admin
 credentials — verify names, never commit values); budget alert set
-(deploy/COST-CONTROLS.md, US$25/month at 50/80/100%).
+(deploy/COST-CONTROLS.md; created Dec 20, 2026 as CA$25/month — the
+billing account is CAD — at 50/80/100%, spend then $4.75).
 
-1. Deploy `meridian-web-ui` to Cloud Run with `--min-instances=0`.
+1. Deploy `meridian-web-ui` to Cloud Run from source:
+
+   ```
+   gcloud run deploy meridian-web-ui --source . \
+     --project meridian-508414 --region us-central1 \
+     --service-account meridian-webui@meridian-508414.iam.gserviceaccount.com \
+     --min-instances=0 --allow-unauthenticated --timeout=900 --memory=1Gi
+   ```
+
+   The `--service-account` flag is required: without it the service runs
+   as the default compute account, Secret Manager access is denied, and
+   the app returns Service Unavailable (verified Dec 20, 2026). Read
+   pages are public by design; destructive actions are admin+CSRF gated.
    Smoke test: page loads, auth enforced (unauthenticated POST to
-   close/liquidate → 401/403), prices show as-of + IEX disclosure,
-   `/healthz` responds.
+   /execute → 403), prices show as-of + IEX disclosure, `/health`
+   responds (`/healthz` is intercepted by Google's frontend on run.app).
 2. Recreate/verify scheduler jobs from `deploy/scheduler.yaml`
-   (`deploy/setup_scheduler.sh`, created paused).
+   (`deploy/setup_scheduler.sh`, created paused). Cadence: daily
+   recalibrate weekdays 15:45 ET, proactive news check weekdays
+   12:30 ET, daytrade open weekdays 09:25 ET (resume last).
 3. Resume `meridian-daily-recalibrate`; watch the first run end to end
-   (run log via `/healthz`, decision journal, billing).
+   (run log via `/health`, decision journal, billing).
 4. Resume `meridian-proactive-recal`; watch the first mid-day check.
 5. Resume `meridian-daytrade-open` LAST, after a clean week of the others.
 6. First week: daily check of run logs, journal entries, GCP billing vs
-   the US$25 cap.
+   the CA$25 cap.
 
 Rollback: pause schedulers first, then delete the service. Firestore data
 and secrets stay.
