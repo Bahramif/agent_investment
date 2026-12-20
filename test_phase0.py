@@ -153,7 +153,20 @@ assert sh.health(fresh, monday)["ok"]
 import portfolio_store
 import inspect
 assert inspect.signature(portfolio_store.record_proactive_check).parameters["keep"].default >= 200
-ok("item 6 scheduler-as-code + cost docs present; missed run flags; journal cap raised from 30")
+assert sh.EXPECTED["meridian-daily-recalibrate"] == (16, 15), sh.EXPECTED
+assert sh.EXPECTED["meridian-proactive-recal"] == (12, 30), sh.EXPECTED
+for rel in ("deploy/scheduler.yaml", "deploy/setup_scheduler.sh"):
+    assert "15 16 * * 1-5" in open(os.path.join(ROOT, rel)).read(), rel
+# /health alias: Google's frontend intercepts /healthz on run.app (404),
+# so /health must serve the same payload.
+portfolio_store.get_run_log = lambda: fresh
+_client = web_ui.app.test_client()
+for _path in ("/health", "/healthz"):
+    _resp = _client.get(_path)
+    assert _resp.status_code == 200, (_path, _resp.status_code)
+    _payload = _resp.get_json()
+    assert set(_payload) >= {"ok", "missed", "last_runs"}, (_path, _payload)
+ok("item 6 scheduler-as-code + cost docs present; missed run flags; journal cap raised from 30; /health alias serves health payload; recalibrate 16:15 ET")
 
 # --- Item 7: model routing --------------------------------------------------
 import llm

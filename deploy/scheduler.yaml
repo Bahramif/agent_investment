@@ -8,7 +8,7 @@ location: us-central1
 service: meridian-web-ui
 jobs:
   - name: meridian-daily-recalibrate
-    schedule: "30 10 * * 1-5"
+    schedule: "15 16 * * 1-5"  # 16:15 ET end-of-day (Frank, Dec 20 2026)
     uri_path: /portfolios/recalibrate_due
     token_header: X-Recalibrate-Token   # value from Secret Manager: recalibrate-token
   - name: meridian-proactive-recal
@@ -20,6 +20,6 @@ jobs:
     kind: cloud-run-job        # meridian-daytrade job; resume LAST, after a clean week
     job: meridian-daytrade
 cost_controls:
-  monthly_budget_usd: 25
+  monthly_budget_cad: 25  # billing account is CAD (created Dec 20, 2026)
   alert_thresholds_pct: [50, 80, 100]
   cloud_run_min_instances: 0

@@ -3555,9 +3555,13 @@ def _log_run(job: str, status: str, detail: str = "") -> None:
 
 
 @app.route("/healthz")
+@app.route("/health")
 def healthz_route():
     """Phase 0: missed scheduled runs are visible here within the next
-    run window (scheduler_health.missed_runs), not silently absent."""
+    run window (scheduler_health.missed_runs), not silently absent.
+    /health is the reachable alias on run.app: Google's frontend
+    intercepts /healthz there and returns its own 404 (verified
+    Dec 20, 2026), so smoke tests and Frank should use /health."""
     import portfolio_store
     from scheduler_health import health
     try:
@@ -3586,7 +3590,8 @@ def recalibrate_due_route():
     _log_run("meridian-daily-recalibrate", "started")
     due = portfolio_store.list_due_portfolios()
     results = []
-    # Run this during market hours, e.g. --schedule "30 10 * * 1-5" --time-zone "America/New_York".
+    # Scheduled weekdays 16:15 ET (deploy/scheduler.yaml) — NOTE: recalibration
+    # only trades while the market is open, so see the follow-up PR discussion.
     # With the market closed nothing trades and the portfolio stays due for the next run.
     for p in due:
         try:

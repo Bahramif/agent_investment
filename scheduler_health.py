@@ -4,7 +4,7 @@ scheduler_health.py — Phase 0: a silent stop must be impossible.
 Every scheduled run logs started/finished/skipped/source-stale
 (portfolio_store.record_run_log). This module's pure check compares the
 last finished run of each job against its expected weekday cadence and
-flags a missed run, so /healthz (and Frank) can see it within the next
+flags a missed run, so /health (and Frank) can see it within the next
 run window instead of discovering weeks later that nothing was watched.
 """
 
@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 # job -> (hour ET, minute ET) it is expected to have run by, weekdays
 EXPECTED = {
-    "meridian-daily-recalibrate": (10, 30),
+    "meridian-daily-recalibrate": (16, 15),
     "meridian-proactive-recal": (12, 30),
 }
 GRACE_HOURS = 26          # a weekday run is "missed" if none finished in this window
