@@ -255,7 +255,7 @@ class InvestmentFirmAgent:
         from universe import EQUITIES, THEMES
         universe = UniverseConfig(equities=EQUITIES, forex=[], crypto=[], themes=THEMES)
         # max_workers=3: started at 4 (empirically safe for a single burst of
-        # ~450 price+news calls at 223 symbols), but a day of heavy testing
+        # ~450 price+news calls at 217 symbols), but a day of heavy testing
         # against this same account pushed it into repeated rate-limit
         # retries even at 4 — a single request went from ~90s to 5m43s once
         # alpaca_clients.py's retry-with-backoff had to absorb several 429s.

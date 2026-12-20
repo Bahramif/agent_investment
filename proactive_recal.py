@@ -881,7 +881,8 @@ def _evaluate(p, cfg, deps, today, book, dry_run, ev, trig, pool) -> CheckResult
     # 10% of portfolio value need Frank's approval before execution.
     gated = [s for s in exits if needs_approval(thesis_breaking=s in news_exits,
                                                 weight=(rows_by_sym.get(s) or {}).get("weight"))]
-    if gated and not dry_run and not cfg.dry_run:
+    if gated and not dry_run and not cfg.dry_run and deps.market_open_fn() \
+            and not trade_block(p, today):
         pending = {"exits": exits, "gated": gated, "reason": reason,
                    "requested_at": datetime.now(timezone.utc).isoformat(),
                    "citations": review.get("citations") or {},

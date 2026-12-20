@@ -1,0 +1,25 @@
+# Meridian Cloud Scheduler definitions — SOURCE OF TRUTH (Phase 0).
+# If the console jobs are deleted, recreate them from this file with
+# deploy/setup_scheduler.sh. Jobs are created PAUSED; resume one at a time
+# per the redeploy runbook in README.md. Times are America/New_York,
+# weekdays only; market-closed handling lives in the endpoints.
+project: meridian-508414
+location: us-central1
+service: meridian-web-ui
+jobs:
+  - name: meridian-daily-recalibrate
+    schedule: "30 10 * * 1-5"
+    uri_path: /portfolios/recalibrate_due
+    token_header: X-Recalibrate-Token   # value from Secret Manager: recalibrate-token
+  - name: meridian-proactive-recal
+    schedule: "30 12 * * 1-5"
+    uri_path: /portfolios/proactive_check
+    token_header: X-Recalibrate-Token
+  - name: meridian-daytrade-open
+    schedule: "25 9 * * 1-5"
+    kind: cloud-run-job        # meridian-daytrade job; resume LAST, after a clean week
+    job: meridian-daytrade
+cost_controls:
+  monthly_budget_usd: 25
+  alert_thresholds_pct: [50, 80, 100]
+  cloud_run_min_instances: 0

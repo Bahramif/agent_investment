@@ -98,10 +98,12 @@ RED_FLAGS = [r"\bfraud\b", r"\bsec (probe|investigation|charges?)\b", r"\bsubpoe
 _RED = re.compile("|".join(RED_FLAGS), re.I)
 
 
-def red_flag(headlines: Iterable[str]) -> Optional[str]:
+def red_flag(headlines: Iterable) -> Optional[str]:
+    from evidence import headline_of
     for h in headlines or []:
-        if _RED.search(str(h)):
-            return str(h)[:200]
+        text = headline_of(h)
+        if _RED.search(text):
+            return text[:200]
     return None
 
 
@@ -191,8 +193,9 @@ def build_review_prompt(portfolio: Dict[str, Any], plan: Sequence[Dict[str, Any]
                      f"{float(weights.get(o['symbol'], 0)):.0%}) | " + ", ".join(sig))
         if n.get("rationale"):
             lines.append(f"    why: {str(n['rationale'])[:240]}")
+        from evidence import article_line
         for h in (headlines.get(o["symbol"]) or [])[:3]:
-            lines.append(f"    • {str(h)[:160]}")
+            lines.append(f"    • {article_line(h)[:200]}")
     if track_record:
         lines += ["", "TRACK RECORD of this firm's past calls (graded on what the market did next):"]
         lines += [f"  {t}" for t in track_record[:12]]

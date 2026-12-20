@@ -121,7 +121,7 @@ def _max_per_name_for(top_n: int) -> float:
     if top_n >= min_names:
         cap = max(1.0 / top_n, min(cap, limit))
     return cap
-# With 223 real candidates, the heuristic scorer's convictions cluster too
+# With 217 real candidates, the heuristic scorer's convictions cluster too
 # closely together to differentiate meaningfully — without a cap, water_fill
 # spreads the budget near-equally across 50-70+ names instead of
 # concentrating on the agents' actual top picks. This is a GLOBAL cap across
@@ -489,14 +489,23 @@ NODE_LABELS = {
 HIDDEN_NODES = {"forex_analyst", "crypto_analyst"}
 
 
-def _live_prices(symbols: List[str]) -> Dict[str, float]:
+def _live_quotes(symbols: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Phase 0 freshness: {symbol: {price, as_of, feed}} — IEX pinned,
+    trade timestamp carried, never discarded."""
     if not symbols:
         return {}
     from alpaca.data.historical import StockHistoricalDataClient
     from alpaca.data.requests import StockLatestTradeRequest
+    from alpaca.data.enums import DataFeed
     sc = apply_default_timeout(StockHistoricalDataClient(_ALPACA_API_KEY, _ALPACA_SECRET_KEY))
-    trades = sc.get_stock_latest_trade(StockLatestTradeRequest(symbol_or_symbols=symbols))
-    return {sym: float(t.price) for sym, t in trades.items()}
+    trades = sc.get_stock_latest_trade(StockLatestTradeRequest(symbol_or_symbols=symbols, feed=DataFeed.IEX))
+    return {sym: {"price": float(t.price),
+                  "as_of": t.timestamp.isoformat() if getattr(t, "timestamp", None) else None,
+                  "feed": "iex"} for sym, t in trades.items()}
+
+
+def _live_prices(symbols: List[str]) -> Dict[str, float]:
+    return {sym: q["price"] for sym, q in _live_quotes(symbols).items()}
 
 
 def _momentum(symbols: List[str]) -> Dict[str, float]:
@@ -1060,7 +1069,7 @@ def _all_portfolios_enriched() -> List[Dict[str, Any]]:
                 and _reconcile_portfolio_orders(row["id"], min_interval=30.0):
             raw[i] = portfolio_store.get_portfolio(row["id"]) or row
     all_symbols = sorted({sym for p in raw for sym in (p.get("holdings") or {})})
-    live = _live_prices(all_symbols)
+    live = _live_quotes(all_symbols)
     return [_mark_to_market(p, live) for p in raw]
 
 
@@ -2657,6 +2666,11 @@ PORTFOLIO_PAGE = """
   <h1>Your Portfolio</h1>
   {{ selector|safe }}
   <div class="paper-banner">📝 Alpaca PAPER account — not real money.</div>
+  <p class="meta-row">Prices as of {{ p.prices_as_of or 'unknown/stale' }} ({{ p.price_feed or 'iex' }} feed)
+    {% if p.unknown_prices %}· <b style="color:#a3312f;">unknown/stale price for {{ p.unknown_prices|join(', ') }} — excluded from value, not shown at entry price</b>{% endif %}
+    · next scheduled recalibration {{ p.next_rebalance_date or 'manual only' }}
+    {% if p.proactive_checks %}· last agent run {{ p.proactive_checks[-1].at[:16]|replace('T',' ') }} UTC ({{ p.proactive_checks[-1].action }}){% endif %}
+    {% if p.idle_cash_pct is not none %}· idle cash {{ '%.1f'|format(p.idle_cash_pct * 100) }}% ({{ p.idle_cash_reason }}){% endif %}</p>
 
   {% if error %}<div class="warn">{{ error }}</div>{% endif %}
 
@@ -2863,23 +2877,39 @@ PORTFOLIOS_PAGE = """
 PORTFOLIOS_PAGE = PORTFOLIOS_PAGE.replace("<body>", "<body>\n" + TOP_NAV, 1)
 
 
-def _mark_to_market(p: Dict[str, Any], live: Dict[str, float]) -> Dict[str, Any]:
+def _mark_to_market(p: Dict[str, Any], live: Dict[str, Any]) -> Dict[str, Any]:
+    """Phase 0: a missing live quote is unknown/stale — its value is
+    EXCLUDED and flagged, never silently the entry price. `live` values
+    may be floats (legacy) or {price, as_of, feed} quote dicts."""
     holdings = p.get("holdings") or {}
     holdings_value = 0.0
-    holdings_display = []
+    holdings_display, unknown = [], []
+    as_ofs = []
     for symbol, h in holdings.items():
-        current = live.get(symbol)
-        row_value = (current or h["entry_price"]) * h["shares"]
-        holdings_value += row_value
+        q = live.get(symbol)
+        current = q.get("price") if isinstance(q, dict) else q
+        if isinstance(q, dict) and q.get("as_of"):
+            as_ofs.append(q["as_of"])
+        if current:
+            row_value = current * h["shares"]
+            holdings_value += row_value
+        else:
+            row_value, unknown = None, unknown + [symbol]
         holdings_display.append({"symbol": symbol, "shares": h["shares"],
                                  "entry_price": h["entry_price"], "current_price": current,
+                                 "price_as_of": q.get("as_of") if isinstance(q, dict) else None,
                                  "value": row_value})
     holdings_display.sort(key=lambda h: h["symbol"])
-    mtm_value = holdings_value + p.get("cash_remaining", 0.0)
+    cash = float(p.get("cash_remaining", 0.0) or 0.0)
+    mtm_value = holdings_value + cash
     capital = p.get("capital") or 1.0
     return_pct = (mtm_value - capital) / capital * 100
     return {
         **p, "holdings_display": holdings_display, "mtm_value": mtm_value,
+        "unknown_prices": unknown, "prices_as_of": max(as_ofs) if as_ofs else None,
+        "price_feed": "iex",
+        "idle_cash_pct": (cash / mtm_value) if mtm_value > 0 else None,
+        "idle_cash_reason": "residue from caps/rounding/vetoed buys; T-bill sweep is Phase 1",
         "return_pct": return_pct,
         # Explicit .get(), not just whatever **p carries: portfolios created
         # before this field existed have NO "estimated_1mo_return" key at
@@ -3397,6 +3427,34 @@ def news_watch_route(portfolio_id: str):
     return redirect(f"/portfolios/{portfolio_id}")
 
 
+@app.route("/portfolios/<portfolio_id>/approve_proactive", methods=["POST"])
+def approve_proactive_route(portfolio_id: str):
+    """Phase 0 approval gate: Frank approves a pending thesis-breaking /
+    >10% exit the news watch flagged instead of executing. Admin session +
+    CSRF like every destructive action. Executes exactly the recorded
+    pending exits, once — the approval is logged as its own check entry so
+    the same pending item can't be approved twice."""
+    blocked = _require_admin_csrf()
+    if blocked:
+        return blocked
+    import portfolio_store
+    from datetime import datetime, timezone
+    p = portfolio_store.get_portfolio(portfolio_id)
+    checks = (p or {}).get("proactive_checks") or []
+    pending = ((checks[-1].get("review") or {}).get("pending_approval") if checks else None)
+    if not pending or not pending.get("exits"):
+        return portfolio_detail(portfolio_id, notice="No pending approval on the latest news-watch check.")
+    exits = [str(s).upper() for s in pending["exits"]]
+    reason = f"Approved by Frank: {pending.get('reason', '')}"
+    result = recalibrate_portfolio(portfolio_id, trigger="proactive", reason=reason, exclude=exits)
+    portfolio_store.record_proactive_check(portfolio_id, {
+        "name": (p or {}).get("name", ""), "action": "approved" if not result.get("error") else "error",
+        "reason": reason, "source": "frank", "review": {"approved_exits": exits},
+        "triggers": [], "coverage": {}, "journal": [],
+        "at": datetime.now(timezone.utc).isoformat()})
+    return portfolio_detail(portfolio_id, notice=result.get("error"))
+
+
 RECALIBRATE_PREVIEW_PAGE = """
 <!doctype html>
 <html>
@@ -3487,6 +3545,27 @@ def _recalibrate_token() -> Optional[str]:
     return _secret("recalibrate-token")
 
 
+def _log_run(job: str, status: str, detail: str = "") -> None:
+    """Phase 0 run log; never let logging break a scheduled run."""
+    try:
+        import portfolio_store
+        portfolio_store.record_run_log(job, status, detail)
+    except Exception as e:
+        print(f"[web_ui] run log failed ({job}/{status}): {e}")
+
+
+@app.route("/healthz")
+def healthz_route():
+    """Phase 0: missed scheduled runs are visible here within the next
+    run window (scheduler_health.missed_runs), not silently absent."""
+    import portfolio_store
+    from scheduler_health import health
+    try:
+        return health(portfolio_store.get_run_log())
+    except Exception as e:
+        return {"ok": False, "error": str(e)}, 503
+
+
 @app.route("/portfolios/recalibrate_due", methods=["POST"])
 def recalibrate_due_route():
     """Hit once a day by a real Cloud Scheduler job — finds every OPEN
@@ -3504,7 +3583,7 @@ def recalibrate_due_route():
         return {"error": "recalibrate token not configured — refusing to run unprotected"}, 503
     if request.headers.get("X-Recalibrate-Token") != expected:
         return {"error": "unauthorized"}, 403
-
+    _log_run("meridian-daily-recalibrate", "started")
     due = portfolio_store.list_due_portfolios()
     results = []
     # Run this during market hours, e.g. --schedule "30 10 * * 1-5" --time-zone "America/New_York".
@@ -3515,6 +3594,8 @@ def recalibrate_due_route():
             results.append({"id": p["id"], "name": p["name"], **r})
         except Exception as e:
             results.append({"id": p["id"], "name": p["name"], "error": str(e)})
+    _log_run("meridian-daily-recalibrate", "finished" if due else "skipped",
+             f"checked {len(due)} due portfolio(s)")
     return {"checked": len(due), "results": results}
 
 
@@ -3575,13 +3656,13 @@ def _daily_closes(symbols: List[str], start: Any) -> Dict[str, Dict[Any, float]]
     from alpaca.data.historical import StockHistoricalDataClient
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame
-    from alpaca.data.enums import Adjustment
+    from alpaca.data.enums import Adjustment, DataFeed
     sc = apply_default_timeout(StockHistoricalDataClient(_ALPACA_API_KEY, _ALPACA_SECRET_KEY))
     out: Dict[str, Dict[Any, float]] = {}
     for i in range(0, len(symbols), 100):
         # split-adjusted: a split inside the window must not look like a crash
         bars = sc.get_stock_bars(StockBarsRequest(symbol_or_symbols=symbols[i:i + 100], timeframe=TimeFrame.Day,
-                                                  adjustment=Adjustment.SPLIT,
+                                                  adjustment=Adjustment.SPLIT, feed=DataFeed.IEX,
                                                   start=datetime.combine(start, dtime(0), tzinfo=timezone.utc)))
         for sym, bs in (getattr(bars, "data", None) or {}).items():
             out[sym] = {b.timestamp.date(): float(b.close) for b in bs}
@@ -3715,53 +3796,60 @@ def _intraday_quotes(symbols: List[str]) -> Dict[str, Dict[str, float]]:
         return {}
     from alpaca.data.historical import StockHistoricalDataClient
     from alpaca.data.requests import StockSnapshotRequest
+    from alpaca.data.enums import DataFeed
     sc = apply_default_timeout(StockHistoricalDataClient(_ALPACA_API_KEY, _ALPACA_SECRET_KEY))
     snaps: Dict[str, Any] = {}
     for i in range(0, len(symbols), 100):          # a sector pool can be 100+ names; keep each request modest
-        snaps.update(sc.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=symbols[i:i + 100])) or {})
-    out: Dict[str, Dict[str, float]] = {}
+        snaps.update(sc.get_stock_snapshot(StockSnapshotRequest(
+            symbol_or_symbols=symbols[i:i + 100], feed=DataFeed.IEX)) or {})
+    out: Dict[str, Dict[str, Any]] = {}
     for sym, sn in snaps.items():
         trade, prev = getattr(sn, "latest_trade", None), getattr(sn, "previous_daily_bar", None)
         if trade is not None and prev is not None and trade.price and prev.close:
-            out[sym] = {"price": float(trade.price), "prev_close": float(prev.close)}
+            out[sym] = {"price": float(trade.price), "prev_close": float(prev.close),
+                        "as_of": trade.timestamp.isoformat() if getattr(trade, "timestamp", None) else None,
+                        "feed": "iex"}
     return out
 
 
 _NEWS_CLIENT = None
 
 
-def _headlines(symbol: str, days: int) -> List[str]:
+def _headlines(symbol: str, days: int) -> List[Dict[str, Any]]:
+    """Phase 0: full article records with provenance, not headline strings."""
     global _NEWS_CLIENT
     if _NEWS_CLIENT is None:
         from alpaca.data.historical.news import NewsClient
         from alpaca_clients import AlpacaNewsClient
         _NEWS_CLIENT = AlpacaNewsClient(NewsClient(_ALPACA_API_KEY, _ALPACA_SECRET_KEY))
-    return _NEWS_CLIENT.get_recent_headlines(symbol, days)
+    return _NEWS_CLIENT.get_recent_articles(symbol, days)
 
 
 _NEWS_RAW = None
 
 
-def _headlines_many(symbols: List[str], days: int) -> Dict[str, List[str]]:
-    """{symbol: [headline, ...]} for many symbols in ONE batched Alpaca news
+def _headlines_many(symbols: List[str], days: int) -> Dict[str, List[Dict[str, Any]]]:
+    """{symbol: [article, ...]} for many symbols in ONE batched Alpaca news
     request (the SDK pages internally; capped at 500 articles). Each article
-    lists the tickers it covers, so it is filed under every watched one."""
+    lists the tickers it covers, so it is filed under every watched one.
+    Phase 0: articles carry url/source/published_at/summary — provenance is
+    no longer dropped at ingestion."""
     global _NEWS_RAW
     from datetime import datetime, timedelta, timezone
     from alpaca.data.historical.news import NewsClient
     from alpaca.data.requests import NewsRequest
     if _NEWS_RAW is None:
         _NEWS_RAW = apply_default_timeout(NewsClient(_ALPACA_API_KEY, _ALPACA_SECRET_KEY))
+    from evidence import normalize_article
     wanted = set(symbols)
-    out: Dict[str, List[str]] = {}
+    out: Dict[str, List[Dict[str, Any]]] = {}
     news = _NEWS_RAW.get_news(NewsRequest(symbols=",".join(sorted(wanted)), limit=500,
                                           start=datetime.now(timezone.utc) - timedelta(days=days)))
-    for a in (news.data.get("news", []) if news else []):
-        headline = a["headline"] if isinstance(a, dict) else a.headline
-        tickers = a["symbols"] if isinstance(a, dict) else a.symbols
-        for t in tickers or []:
-            if t in wanted and headline not in out.setdefault(t, []):
-                out[t].append(headline)
+    for raw in (news.data.get("news", []) if news else []):
+        article = normalize_article(raw)
+        for t in article["symbols"]:
+            if t in wanted and article["headline"] not in [x["headline"] for x in out.setdefault(t, [])]:
+                out[t].append(article)
     return out
 
 
@@ -3790,6 +3878,7 @@ def proactive_check_route():
         return {"error": "recalibrate token not configured — refusing to run unprotected"}, 503
     if request.headers.get("X-Recalibrate-Token") != expected:
         return {"error": "unauthorized"}, 403
+    _log_run("meridian-proactive-recal", "started")
     dry_run = request.args.get("dry_run") in ("1", "true", "yes")
 
     def recalibrate(pid: str, reason: str, exits: Sequence[str] = ()) -> Dict[str, Any]:
@@ -3814,6 +3903,9 @@ def proactive_check_route():
                          verdict_load_fn=portfolio_store.get_news_verdicts,
                          verdict_save_fn=portfolio_store.save_news_verdicts)
     results = run_proactive_check(portfolios, cfg, deps, dry_run=dry_run)
+    _log_run("meridian-proactive-recal", "finished" if results else "skipped",
+             f"checked {len(results)} portfolio(s); actions: "
+             + ", ".join(sorted({r.action for r in results})))
     return {"dry_run": dry_run or cfg.dry_run, "checked": len(results),
             "results": [{"id": r.portfolio_id, "name": r.name, "action": r.action, "reason": r.reason,
                          "source": r.source} for r in results]}
@@ -3921,16 +4013,16 @@ PORTFOLIO_DETAIL_PAGE = """
       <td><a href="/stock/{{ h.symbol }}">{{ h.symbol }}</a></td>
       <td>{{ h.shares }}</td>
       <td>${{ '%.2f'|format(h.entry_price) }}</td>
-      <td>{% if h.current_price %}${{ '%.2f'|format(h.current_price) }}{% endif %}</td>
-      <td>${{ '{:,.2f}'.format(h.value) }}</td>
+      <td>{% if h.current_price %}${{ '%.2f'|format(h.current_price) }}{% if h.price_as_of %}<div style="color:#888;font-size:0.72rem;">as of {{ h.price_as_of[:16]|replace('T',' ') }} UTC · iex</div>{% endif %}{% else %}<span style="color:#a3312f;">unknown/stale</span>{% endif %}</td>
+      <td>{% if h.value is not none %}${{ '{:,.2f}'.format(h.value) }}{% else %}—{% endif %}</td>
     </tr>
     {% endfor %}
     <tr style="font-weight:700;border-top:2px solid #ddd;">
       <td colspan="4">Holdings total</td>
-      <td>${{ '{:,.2f}'.format(p.holdings_display|sum(attribute='value')) }}</td>
+      <td>${{ '{:,.2f}'.format(p.holdings_display|selectattr('value')|sum(attribute='value')) }}</td>
     </tr>
     <tr>
-      <td colspan="4">Cash</td>
+      <td colspan="4">Cash{% if p.idle_cash_pct is not none %} ({{ '%.1f'|format(p.idle_cash_pct * 100) }}% idle — {{ p.idle_cash_reason }}){% endif %}</td>
       <td>${{ '{:,.2f}'.format(p.cash_remaining or 0.0) }}</td>
     </tr>
     <tr style="font-weight:700;border-top:2px solid #ddd;">
@@ -4027,7 +4119,15 @@ PORTFOLIO_DETAIL_PAGE = """
     {% for c in (p.proactive_checks|reverse|list)[:7] %}
     <tr>
       <td>{{ c.at[:10] }}</td>
-      <td><b>{{ c.action }}</b>{% if c.source and c.source != 'rules' %}<div style="color:#888;font-size:0.78rem;">{{ (c.review.model if c.review and c.review.model else c.source) if c.source != 'fallback' else 'backup rule' }}{% if c.source != 'fallback' and c.review and c.review.confidence is not none %} · {{ '%.0f'|format(c.review.confidence * 100) }}%{% endif %}</div>{% endif %}</td>
+      <td><b>{{ c.action }}</b>{% if c.source and c.source != 'rules' %}<div style="color:#888;font-size:0.78rem;">{{ (c.review.model if c.review and c.review.model else c.source) if c.source != 'fallback' else 'backup rule' }}{% if c.review and c.review.confidences %}{% for sym, conf in c.review.confidences|dictsort %} · {{ sym }} {{ '%.0f'|format(conf * 100) }}%{% endfor %}{% endif %}</div>{% endif %}
+        {% if c.review and c.review.citations %}<div style="font-size:0.78rem;">{% for sym, cite in c.review.citations|dictsort %}{% if cite.url %}<a href="{{ cite.url }}" target="_blank" rel="noopener">{{ sym }} source: {{ cite.source or 'article' }}</a>{% else %}{{ sym }}: {{ cite.headline }}{% endif %}{% if cite.published_at %} ({{ cite.published_at[:10] }}){% endif %}<br>{% endfor %}</div>{% endif %}
+        {% if c.review and c.review.pending_approval and loop.first %}
+        <form method="post" action="/portfolios/{{ p.id }}/approve_proactive" style="margin-top:6px;"
+              onsubmit="return confirm('Approve selling {{ c.review.pending_approval.exits|join(', ') }} now (paper orders)?');">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" style="background:#0d1117;color:#fff;border:none;font-size:0.8rem;padding:6px 12px;border-radius:8px;cursor:pointer;font-weight:600;">
+            Approve sale of {{ c.review.pending_approval.exits|join(', ') }}</button>
+        </form>{% endif %}</td>
       <td style="white-space:normal;">{{ c.reason }}{% if c.triggers %}<div style="color:#888;font-size:0.8rem;">{{ c.triggers|join('; ') }}</div>{% endif %}
         {% if c.coverage %}<div style="color:#888;font-size:0.78rem;">watched {{ c.coverage.holdings }} holdings + {{ c.coverage.sector_stocks }} other {{ p.sectors|join('/') }} stocks · {{ c.coverage.with_news }} with news{% if c.coverage.big_movers %} · {{ c.coverage.big_movers }} big movers{% endif %}</div>{% endif %}</td>
     </tr>
@@ -4108,7 +4208,7 @@ def portfolio_detail(portfolio_id: str, notice: Optional[str] = None):
     # instead of the intended graceful `error` banner. Enrichment now
     # always runs; only the chart itself is allowed to fail independently.
     try:
-        live = _live_prices(symbols)
+        live = _live_quotes(symbols)
         p = _mark_to_market(p, live)
     except Exception as e:
         error = f"Could not load current prices: {e}"
