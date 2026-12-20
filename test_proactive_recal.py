@@ -27,6 +27,7 @@ from test_portfolio_page_reconcile import FakeTradingClient, base_doc, install, 
 web_ui = harness.web_ui
 import alpaca.trading.client as alpaca_trading_client   # noqa: E402
 import os                                                # noqa: E402
+os.environ["MERIDIAN_EVIDENCE_ENRICH"] = "0"  # Phase 1 enrichment hits live EDGAR/GDELT; off in tests
 import anthropic                                         # noqa: E402
 import llm                                               # noqa: E402
 
