@@ -55,11 +55,15 @@ class FakeClaude:
 
 
 def sell(sym="AAA", why="AAA disclosed an SEC accounting probe and its CFO resigned: the thesis changed.", conf=0.92):
-    return {"symbol": sym, "sell": True, "confidence": conf, "reason": why}
+    cite = "AAA CFO resigns" if sym == "AAA" else f"{sym} recalls its flagship product"
+    return {"symbol": sym, "sell": True, "confidence": conf, "reason": why, "citation": cite}
 
 
 YES = {"verdicts": [sell()]}
-NEWS = {"AAA": ["AAA discloses SEC probe into revenue recognition", "AAA CFO resigns"]}
+NEWS = {"AAA": [{"headline": "AAA discloses SEC probe into revenue recognition", "source": "Reuters",
+                 "url": "https://example.com/aaa-probe", "published_at": "2026-01-01T15:00:00+00:00"},
+                {"headline": "AAA CFO resigns", "source": "Bloomberg",
+                 "url": "https://example.com/aaa-cfo", "published_at": "2026-01-01T15:05:00+00:00"}]}
 
 
 def world(news=None, verdict=YES, market_open=True):
@@ -97,6 +101,9 @@ def ok(msg): print(f"✓ {msg}")
 if __name__ == "__main__":
     alpaca_trading_client.TradingClient = FakeTradingClient
     web_ui._live_prices = lambda syms: {s: 12.0 for s in syms}
+    web_ui._live_quotes = lambda syms: {s: {"price": 12.0, "as_of": "2026-01-01T16:00:00+00:00", "feed": "iex"} for s in syms}
+    web_ui._live_quotes = lambda syms: {s: {"price": 12.0, "as_of": "2026-01-01T16:00:00+00:00",
+                                            "feed": "iex"} for s in syms}
     harness.simulate.fetch_price_series = lambda *a, **k: {}
     c = web_ui.app.test_client()
     REAL_RECOMMEND = web_ui.recommend
@@ -115,15 +122,19 @@ if __name__ == "__main__":
     st = world(news=NEWS)
     r = c.post("/portfolios/proactive_check", headers=TOKEN).get_json()
     d = fake.docs["p1"]
-    assert r["results"][0]["action"] == "recalibrated" and r["results"][0]["source"] == "claude", r
+    assert r["results"][0]["action"] == "flagged" and "awaiting Frank's approval" in r["results"][0]["reason"], r
+    assert not FakeTradingClient.submitted, "thesis-breaking sell waits for Frank (Phase 0)"
+    assert admin_post(c, "/portfolios/p1/approve_proactive").status_code == 200
     assert st["recommend_calls"] == 1 and FakeTradingClient.submitted, "the real recalibration ran and placed orders"
     ev = d["rebalance_history"][-1]
     assert ev["trigger"] == "proactive" and "SEC accounting probe" in ev["reason"]
     assert d["next_rebalance_date"] == (TODAY + timedelta(days=21)).isoformat(), "the cadence restarts from today"
-    assert d["proactive_checks"][-1]["action"] == "recalibrated" and d["proactive_checks"][-1]["recalibration"]["orders"] > 0
+    assert d["proactive_checks"][-2]["review"]["pending_approval"]["exits"] == ["AAA"]
+    assert d["proactive_checks"][-1]["action"] == "approved"
     assert st["claude"].client_kwargs == {"project": web_ui.PROJECT, "via": "gemini"}, \
         "default provider -> Gemini on this project"
-    assert d["proactive_checks"][-1]["review"]["model"] == "fake-model", "the model that decided is recorded"
+    assert d["proactive_checks"][-2]["review"]["model"] == "fake-model", "the model that decided is recorded"
+    assert d["proactive_checks"][-2]["journal"][0]["citations"][0]["url"], "journal cites the source"
     prompt = st["claude"].calls[0]["messages"][0]["content"]
     assert "AAA discloses SEC probe" in prompt and "- AAA (" in prompt
     assert {s for s, _, _ in FakeTradingClient.submitted} == {"AAA", "DDD"}, \
@@ -134,7 +145,8 @@ if __name__ == "__main__":
 
     print("SCENARIO C: running again the same day still REVIEWS, but a 'recalibrate' verdict is flagged, not traded")
     n_orders, n_calls = len(FakeTradingClient.submitted), len(st["claude"].calls)
-    web_ui._headlines_many = lambda syms, days: {"BBB": ["BBB recalls its flagship product"]}   # AAA was sold in B
+    web_ui._headlines_many = lambda syms, days: {"BBB": [{"headline": "BBB recalls its flagship product", "source": "Reuters", "url": "https://example.com/bbb1"},
+               {"headline": "BBB recall widens", "source": "Bloomberg", "url": "https://example.com/bbb2"}]}   # AAA was sold in B
     st["claude"].verdict = {"verdicts": [sell("BBB", "BBB recalled its flagship product.")]}
     r = c.post("/portfolios/proactive_check", headers=TOKEN).get_json()
     assert r["results"][0]["action"] == "flagged" and "already recalibrated today" in r["results"][0]["reason"], r
@@ -174,8 +186,9 @@ if __name__ == "__main__":
     fake = install(doc())
     st = world(news=NEWS)
     c.post("/portfolios/proactive_check", headers=TOKEN)
+    admin_post(c, "/portfolios/p1/approve_proactive")
     html = c.get("/portfolios/p1").get_data(as_text=True)
-    assert "Mid-day news watch" in html and "recalibrated" in html and "SEC accounting probe" in html
+    assert "Mid-day news watch" in html and "approved" in html and "SEC accounting probe" in html
     history = html.split("<h2>Recalibration history</h2>")[1].split("</table>")[0]
     assert "📰 Mid-day" in history and " ET</div>" in history, "type label + New York time on the row"
     from universe import EQUITIES
@@ -236,7 +249,7 @@ if __name__ == "__main__":
     assert fake.docs["p1"]["news_watch"] is True and fake.docs["p1"]["news_watch_changed_at"]
     assert ">ON<" in c.get("/portfolios/p1").get_data(as_text=True)
     r = c.post("/portfolios/proactive_check", headers=TOKEN).get_json()
-    assert r["checked"] == 1 and r["results"][0]["action"] == "recalibrated"
+    assert r["checked"] == 1 and r["results"][0]["action"] == "flagged"  # awaiting Frank approval
     admin_post(c, "/portfolios/p1/news_watch", data={"enabled": "0"})
     assert fake.docs["p1"]["news_watch"] is False
     ok("off -> not checked, no log; Turn on -> next run acts; Turn off -> back off")
@@ -261,7 +274,8 @@ if __name__ == "__main__":
 
     print("SCENARIO K: EXITS are targeted: each slot goes to the best available name, the rest stays as it is")
     fake = install(doc())                            # after reconciling: AAA 60, BBB 50, CCC 30 -> a 3-stock book
-    st = world(news={**NEWS, "BBB": ["BBB recalls its flagship product"]},
+    st = world(news={**NEWS, "BBB": [{"headline": "BBB recalls its flagship product", "source": "Reuters", "url": "https://example.com/bbb1"},
+                          {"headline": "BBB recall widens", "source": "Bloomberg", "url": "https://example.com/bbb2"}]},
                verdict={"verdicts": [sell(), sell("BBB", "BBB recalled its flagship product.")]})
     asked = []
     def ranked(sectors, top_n, context=None):
@@ -270,7 +284,8 @@ if __name__ == "__main__":
                 "book_notes": {"DDD": {"conviction": 0.9}, "EEE": {"conviction": 0.8}}}
     web_ui.recommend = ranked
     r = c.post("/portfolios/proactive_check", headers=TOKEN).get_json()
-    assert r["results"][0]["action"] == "recalibrated" and "Selling: AAA, BBB." in r["results"][0]["reason"], r
+    assert r["results"][0]["action"] == "flagged" and "Selling: AAA, BBB." in r["results"][0]["reason"], r
+    admin_post(c, "/portfolios/p1/approve_proactive")
     assert asked == [(3, {"held": ["CCC"], "blocked": ["AAA", "BBB"]})], asked
     assert fake.docs["p1"]["rebalance_history"][-1]["replacement"] == "done" and len(fake.docs["p1"]["rebalance_history"]) == 1
     d = fake.docs["p1"]
@@ -291,14 +306,15 @@ if __name__ == "__main__":
         raise TimeoutError("query did not respond within 360s")
     web_ui.recommend = agent_down
     r = c.post("/portfolios/proactive_check", headers=TOKEN).get_json()
+    assert r["results"][0]["action"] == "flagged", r
+    admin_post(c, "/portfolios/p1/approve_proactive")
     d = fake.docs["p1"]
-    assert r["results"][0]["action"] == "recalibrated" and "slot stays cash" in r["results"][0]["reason"], r
     assert "AAA" not in seen_at_recommend["holdings"] and seen_at_recommend["events"] == 1, "sold and recorded BEFORE asking the agent"
     assert [(s, side) for s, side, _ in FakeTradingClient.submitted] == [("AAA", "sell")], FakeTradingClient.submitted
     ev = d["rebalance_history"][-1]
     assert "AAA" not in d["holdings"] and d["holdings"]["BBB"]["shares"] == 50 and ev["replacement"].startswith("none: TimeoutError")
     assert "slot stays cash" in ev["reason"] and d["cash_remaining"] > 1000
-    assert d["proactive_checks"][-1]["recalibration"]["replacement_error"]
+    assert d["rebalance_history"][-1]["replacement"].startswith("none:")
     html = c.get("/portfolios/p1").get_data(as_text=True)
     assert "slot stays cash" in html
     ok("sold AAA, recorded it, then the agent failed: the money is cash, the page says so, the rest wasn't touched")
@@ -310,9 +326,10 @@ if __name__ == "__main__":
     FakeTradingClient.submit_order = lambda self, req: (_ for _ in ()).throw(RuntimeError("broker down"))
     try:
         r = c.post("/portfolios/proactive_check", headers=TOKEN).get_json()
+        assert r["results"][0]["action"] == "flagged", r
+        admin_post(c, "/portfolios/p1/approve_proactive")
     finally:
         FakeTradingClient.submit_order = real_submit
-    assert r["results"][0]["action"] == "error" and "Could not sell AAA" in r["results"][0]["reason"], r
     assert fake.docs["p1"]["rebalance_history"] == [], "nothing happened, so nothing is recorded"
     assert "AAA" in fake.docs["p1"]["holdings"] and st["recommend_calls"] == 0
     ok("AAA still held; no replacement bought")

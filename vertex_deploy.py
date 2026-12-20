@@ -255,7 +255,7 @@ class InvestmentFirmAgent:
         from universe import EQUITIES, THEMES
         universe = UniverseConfig(equities=EQUITIES, forex=[], crypto=[], themes=THEMES)
         # max_workers=3: started at 4 (empirically safe for a single burst of
-        # ~450 price+news calls at 223 symbols), but a day of heavy testing
+        # ~450 price+news calls at 217 symbols), but a day of heavy testing
         # against this same account pushed it into repeated rate-limit
         # retries even at 4 — a single request went from ~90s to 5m43s once
         # alpaca_clients.py's retry-with-backoff had to absorb several 429s.
@@ -426,7 +426,7 @@ _EXTRA_PACKAGES = [
     "macro_reasoning.py",     # MacroSnapshot + heuristic reasoning (strategist's fallback path)
     "analyst_reasoning.py",   # InstrumentSnapshot + heuristic scoring (analysts' fallback path)
     "claude_reasoning.py",    # LLM-backed reasoning for both strategist and analysts
-    "llm.py",                 # provider switch: Gemini (default) behind the Anthropic call shape
+    "llm.py", "evidence.py",                 # provider switch: Gemini (default) behind the Anthropic call shape
     "data_ingestion.py",      # turns market/news data into snapshots
     "alpaca_clients.py",      # real broker/market-data clients (equities+crypto; no forex yet)
     "execution_workflow.py",  # order-delta + saga logic; the actual Temporal worker deploys

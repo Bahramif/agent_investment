@@ -154,6 +154,7 @@ def recalibrate_now(c, pid="p1"):
 if __name__ == "__main__":
     alpaca_trading_client.TradingClient = FakeTradingClient
     web_ui._live_prices = lambda syms: {s: 12.0 for s in syms}
+    web_ui._live_quotes = lambda syms: {s: {"price": 12.0, "as_of": "2026-01-01T16:00:00+00:00", "feed": "iex"} for s in syms}
     simulate.fetch_price_series = lambda *a, **k: {}              # no network for the chart
     c = web_ui.app.test_client()
 
@@ -228,6 +229,7 @@ if __name__ == "__main__":
     finally:
         web_ui.recommend = orig_recommend
         web_ui._live_prices = lambda syms: {s: 12.0 for s in syms}
+    web_ui._live_quotes = lambda syms: {s: {"price": 12.0, "as_of": "2026-01-01T16:00:00+00:00", "feed": "iex"} for s in syms}
     assert seen["symbols"] == ["AAA", "BBB", "CCC"], f"must price the reconciled holdings incl. new CCC, got {seen['symbols']}"
     assert seen["doc_at_recommend"]["holdings"]["AAA"]["shares"] == 60
     ok("recalibration started from AAA 60 / BBB 50 / CCC 30 — not from the stale AAA 100 / BBB 50")

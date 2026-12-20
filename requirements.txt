@@ -1,11 +1,13 @@
-flask
-gunicorn
-google-cloud-aiplatform[reasoningengine,agent-engines]
-google-cloud-secret-manager
-google-cloud-firestore
-alpaca-py
-anthropic[vertex]
-google-genai
-yfinance
-pyyaml
-tzdata
+# Phase 0: pinned (resolved together, Dec 2026). Bump deliberately, run tests.
+Flask==3.1.3
+gunicorn==27.0.1
+google-cloud-aiplatform==2.13.0
+google-cloud-secret-manager==2.34.0
+google-cloud-firestore==2.34.3
+alpaca-py==0.45.0
+anthropic==2.23.0
+google-genai==2.34.0
+yfinance==1.9.0
+PyYAML==6.0.5
+tzdata==2026.6
+numpy==2.5.5

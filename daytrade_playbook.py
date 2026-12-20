@@ -54,7 +54,8 @@ from daytrade_config import KNOWN_STRATEGIES, DayTradingConfig
 from daytrade_engine import Playbook
 from intraday_data import Bar
 
-PLAYBOOK_MODEL = "claude-opus-5"      # once a day — cheap enough to use the strong model, like the strategic view
+import llm as _llm
+PLAYBOOK_MODEL = _llm.model_for_task("daytrade_playbook")   # high tier, once a day
 
 SET_PLAYBOOK_TOOL = {
     "name": "set_playbook",
@@ -210,8 +211,8 @@ def build_prompt(candidates: Sequence[Candidate], market: Dict[str, Dict[str, fl
 
 
 def call_claude(client: Any, prompt: str, model: str = PLAYBOOK_MODEL) -> Dict[str, Any]:
-    response = client.messages.create(
-        model=model, max_tokens=900, tools=[SET_PLAYBOOK_TOOL],
+    response = _llm.create_with_fallback(
+        client, "daytrade_playbook", max_tokens=900, temperature=0, tools=[SET_PLAYBOOK_TOOL],
         tool_choice={"type": "tool", "name": "set_playbook"},
         messages=[{"role": "user", "content": prompt}])
     for block in response.content:

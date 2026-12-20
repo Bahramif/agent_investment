@@ -23,15 +23,19 @@ works unchanged. Only client construction moves here.
     fast 1024 tokens, overridable), so high-stakes calls think longer even
     though both tiers now use the same model. Thought parts are never returned as
     output; their token count is logged so cost stays visible.
-  * Claude model IDs passed by callers are mapped by tier: anything "opus"
-    or "sonnet" -> the strong Gemini model, anything else (haiku) -> fast.
+  * Claude model IDs passed by callers are mapped by tier: "opus" -> strong
+    (high), "sonnet" -> medium, anything else (haiku) -> fast.
   * A blocked prompt/response maps to stop_reason "refusal" and a cut-off to
     "max_tokens" — callers already treat both as failures and fall back.
 
 Provider selection (environment, read at call time):
   MERIDIAN_LLM_PROVIDER   "gemini" (default) | "anthropic"
-  MERIDIAN_GEMINI_STRONG  default "gemini-3.8-flash" (the same as fast, by choice)
+  MERIDIAN_GEMINI_STRONG  default "gemini-4-neon" (high tier; Google's named
+                          upgrade path from gemini-3.1-pro-preview — verify
+                          project access at deploy; falls back to medium)
+  MERIDIAN_GEMINI_MEDIUM  default "gemini-3.8-flash"
   MERIDIAN_GEMINI_FAST    default "gemini-3.8-flash"
+  MERIDIAN_MODEL_HIGH / _MEDIUM / _FAST   Claude-side tier IDs (anthropic provider)
   MERIDIAN_GEMINI_THINKING_STRONG / _FAST   thinking budgets (tokens)
   MERIDIAN_GEMINI_LOCATION  default "global"
 
@@ -49,7 +53,88 @@ from types import SimpleNamespace as NS
 from typing import Any, Dict, List, Optional
 
 DEFAULT_FAST = "gemini-3.8-flash"
-DEFAULT_STRONG = DEFAULT_FAST    # Flash for every call. Set MERIDIAN_GEMINI_STRONG to use another model for this tier.
+DEFAULT_MEDIUM = DEFAULT_FAST
+# High tier: Gemini 4 Neon (Nov 2026), Google's named upgrade path from
+# gemini-3.1-pro-preview (which was verified accessible on this project;
+# Neon access to confirm at deploy). High-tier calls are rare by design
+# (thesis-breaking judge, recalibration review, daily playbook/reflection,
+# strategic view) and fall back to the medium tier on error, so a model
+# outage or missing access never silently skips a decision.
+DEFAULT_STRONG = "gemini-4-neon"
+
+# ---- Phase 0 model routing: task difficulty -> tier -> model ---------------
+# fast   = high-volume/low-difficulty (headline screening, tactical view)
+# medium = per-stock verdicts / rulebook LLM read (desk scoring, sector judge, chat)
+# high   = high-stakes (thesis-breaking sell judgment, recalibration review,
+#          approval recommendations, strategic view, daytrade playbook and
+#          post-close reflection; Phase 1 post-mortems/policy proposals)
+TASK_TIER = {
+    "headline_screening": "fast", "tactical_view": "fast",
+    "desk_scoring": "medium", "sector_judge": "medium", "chat": "medium",
+    "thesis_break_judge": "high", "recalibration_review": "high",
+    "approval_recommendation": "high", "strategic_view": "high",
+    "daytrade_playbook": "high", "daytrade_reflection": "high",
+    "post_mortem": "high", "policy_proposal": "high",
+}
+_TIER_CLAUDE = {"fast": ("MERIDIAN_MODEL_FAST", "claude-haiku-4-5@20251001"),
+                "medium": ("MERIDIAN_MODEL_MEDIUM", "claude-sonnet-5"),
+                "high": ("MERIDIAN_MODEL_HIGH", "claude-opus-5")}
+
+
+def tier_for_task(task: str) -> str:
+    return TASK_TIER.get(task, "medium")
+
+
+def model_for_task(task: str) -> str:
+    """The model ID a call site should request for this task (config-driven)."""
+    env, default = _TIER_CLAUDE[tier_for_task(task)]
+    return os.environ.get(env, default)
+
+
+def resolved_model_for_task(task: str) -> str:
+    """What will actually run: the Gemini tier model under the default provider."""
+    m = model_for_task(task)
+    return gemini_model_for(m) if provider() == "gemini" else m
+
+
+# Per-tier token accounting so spend can be checked against the US$25/month
+# cap (deploy/COST-CONTROLS.md). In-process counters + one log line per call.
+USAGE: Dict[str, Dict[str, int]] = {}
+
+
+def record_usage(tier: str, model: str, usage: Any) -> None:
+    u = USAGE.setdefault(tier, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0})
+    u["calls"] += 1
+    for k in ("input_tokens", "output_tokens", "thinking_tokens"):
+        u[k] += int(getattr(usage, k, 0) or 0) if usage is not None else 0
+    print(f"[llm-cost] tier={tier} model={model} calls={u['calls']} "
+          f"in={u['input_tokens']} thinking={u['thinking_tokens']} out={u['output_tokens']}", flush=True)
+
+
+def usage_summary() -> Dict[str, Dict[str, int]]:
+    return {k: dict(v) for k, v in USAGE.items()}
+
+
+def create_with_fallback(client: Any, task: str, **kw: Any) -> Any:
+    """Route by task tier at temperature 0; a high-tier error/timeout falls
+    back to the medium tier — the decision is never silently skipped."""
+    tier = tier_for_task(task)
+    kw.setdefault("temperature", 0)
+    try:
+        resp = client.messages.create(model=model_for_task(task), **kw)
+    except Exception as e:
+        if tier != "high":
+            raise
+        print(f"[llm] high-tier {task} failed ({e}); falling back to medium tier", flush=True)
+        resp = client.messages.create(model=os.environ.get("MERIDIAN_MODEL_MEDIUM", "claude-sonnet-5"), **kw)
+        tier = "medium(fallback)"
+    record_usage(tier, str(getattr(resp, "model", "") or model_for_task(task)),
+                 getattr(resp, "usage", None))
+    try:
+        resp._tier = tier
+    except Exception:
+        pass
+    return resp
 MAX_OUTPUT_TOKENS = 65536        # Gemini's per-request output limit (thinking counts against it)
 # Vertex answers bursts with 429 RESOURCE_EXHAUSTED ("try again later"); Google's
 # guidance is retry with exponential backoff: 3 attempts, ~2s then ~4s (+jitter).
@@ -74,9 +159,11 @@ def gemini_model_for(claude_model: str) -> str:
     m = (claude_model or "").lower()
     if m.startswith("gemini"):
         return claude_model
-    strong = _is_strong_tier(m)
-    return os.environ.get("MERIDIAN_GEMINI_STRONG" if strong else "MERIDIAN_GEMINI_FAST",
-                          DEFAULT_STRONG if strong else DEFAULT_FAST)
+    if "opus" in m:
+        return os.environ.get("MERIDIAN_GEMINI_STRONG", DEFAULT_STRONG)
+    if "sonnet" in m:
+        return os.environ.get("MERIDIAN_GEMINI_MEDIUM", DEFAULT_MEDIUM)
+    return os.environ.get("MERIDIAN_GEMINI_FAST", DEFAULT_FAST)
 
 
 def _is_strong_tier(claude_model: str) -> bool:
@@ -86,11 +173,16 @@ def _is_strong_tier(claude_model: str) -> bool:
 
 def thinking_budget_for(gemini_model: str, requested_model: str = "") -> int:
     """By the tier the caller asked for when it named one, else by the model."""
-    if _is_strong_tier(requested_model):
-        fast = False
+    if "opus" in (requested_model or "").lower():
+        key, default = "MERIDIAN_GEMINI_THINKING_STRONG", 2048
+    elif "sonnet" in (requested_model or "").lower():
+        key, default = "MERIDIAN_GEMINI_THINKING_MEDIUM", 1024
+    elif requested_model:
+        key, default = "MERIDIAN_GEMINI_THINKING_FAST", 1024
+    elif gemini_model == os.environ.get("MERIDIAN_GEMINI_STRONG", DEFAULT_STRONG):
+        key, default = "MERIDIAN_GEMINI_THINKING_STRONG", 2048
     else:
-        fast = gemini_model == os.environ.get("MERIDIAN_GEMINI_FAST", DEFAULT_FAST)
-    key, default = ("MERIDIAN_GEMINI_THINKING_FAST", 1024) if fast else ("MERIDIAN_GEMINI_THINKING_STRONG", 2048)
+        key, default = "MERIDIAN_GEMINI_THINKING_FAST", 1024
     try:
         return max(0, int(os.environ.get(key, default)))
     except ValueError:
@@ -139,7 +231,9 @@ class GeminiClaudeShim:
 
     def create(self, *, model: str, max_tokens: int, messages: List[Dict[str, Any]],
                tools: Optional[List[Dict[str, Any]]] = None, tool_choice: Optional[Dict[str, Any]] = None,
-               system: Any = None, **_ignored: Any) -> Any:
+               system: Any = None, temperature: float = 0.0, **_ignored: Any) -> Any:
+        # Phase 0: deterministic decisions — temperature 0 unless a caller
+        # explicitly overrides (chat is the only intended exception).
         from google.genai import types
 
         gmodel = gemini_model_for(model)
@@ -148,6 +242,7 @@ class GeminiClaudeShim:
                                   parts=[types.Part(text=_text_of(m.get("content")))])
                     for m in messages if m.get("role") in ("user", "assistant")]
         cfg: Dict[str, Any] = {
+            "temperature": float(temperature),
             # thinking draws from the same output budget; never ask past the model's limit (400 otherwise)
             "max_output_tokens": min(int(max_tokens) + budget, MAX_OUTPUT_TOKENS - 1),
             "thinking_config": types.ThinkingConfig(thinking_budget=budget, include_thoughts=False),
@@ -296,12 +391,14 @@ if __name__ == "__main__":
 
     print("TEST 2: tier mapping and overrides")
     assert gemini_model_for("claude-haiku-4-5@20251001") == DEFAULT_FAST
-    assert gemini_model_for("claude-sonnet-5") == DEFAULT_STRONG
+    assert gemini_model_for("claude-sonnet-5") == DEFAULT_MEDIUM
     assert gemini_model_for("gemini-2.5-pro") == "gemini-2.5-pro"
     assert thinking_budget_for(DEFAULT_FAST) == 1024
-    assert DEFAULT_STRONG == DEFAULT_FAST and "pro" not in DEFAULT_STRONG, "Flash for every call"
-    assert gemini_model_for("claude-opus-5") == gemini_model_for("claude-haiku-4-5") == DEFAULT_FAST
-    assert thinking_budget_for(DEFAULT_FAST, "claude-opus-5") == 2048, "high-stakes calls keep the bigger budget on Flash"
+    assert DEFAULT_STRONG == "gemini-4-neon", "high tier = Gemini 4 Neon"
+    assert gemini_model_for("claude-opus-5") == DEFAULT_STRONG
+    assert gemini_model_for("claude-sonnet-5") == DEFAULT_MEDIUM == DEFAULT_FAST
+    assert gemini_model_for("claude-haiku-4-5") == DEFAULT_FAST
+    assert thinking_budget_for(DEFAULT_STRONG, "claude-opus-5") == 2048, "high tier thinks longer"
     assert thinking_budget_for(DEFAULT_FAST, "claude-haiku-4-5") == 1024
     os.environ["MERIDIAN_GEMINI_STRONG"] = "gemini-2.5-pro"
     os.environ["MERIDIAN_GEMINI_THINKING_STRONG"] = "512"

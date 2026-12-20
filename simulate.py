@@ -88,7 +88,7 @@ def fetch_price_series(
     from alpaca.data.historical import StockHistoricalDataClient
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
-    from alpaca.data.enums import Adjustment
+    from alpaca.data.enums import Adjustment, DataFeed
     from alpaca_clients import apply_default_timeout, retry_on_rate_limit
 
     client = apply_default_timeout(StockHistoricalDataClient(api_key, secret_key))
@@ -105,7 +105,7 @@ def fetch_price_series(
         end_dt = now_safe
     tf = TimeFrame.Day if timeframe == "day" else TimeFrame(1, TimeFrameUnit.Hour)
     request = StockBarsRequest(symbol_or_symbols=symbols, timeframe=tf,
-                               start=start_dt, end=end_dt, adjustment=Adjustment.ALL)
+                               start=start_dt, end=end_dt, adjustment=Adjustment.ALL, feed=DataFeed.IEX)  # Phase 0 pin
     bars = retry_on_rate_limit(client.get_stock_bars, request, max_attempts=5, base_delay=2.0)
     fmt = "%Y-%m-%d" if timeframe == "day" else "%Y-%m-%d %H:%M"
     out: Dict[str, List[Tuple[str, float]]] = {}

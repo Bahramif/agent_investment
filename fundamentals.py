@@ -6,7 +6,7 @@ things this app previously faked or self-derived:
 
   1. "Quality" scoring from actual company fundamentals — REPLACES the flat,
      hardcoded 0.5 quality_score every equity in universe.py previously
-     carried. Confirmed live: every single one of the 223 names had the
+     carried. Confirmed live: every single one of the 217 names had the
      literal identical value 0.5, contributing ZERO discriminating power to
      conviction scoring despite nominally carrying 20% of the formula's
      weight.
@@ -21,7 +21,7 @@ things this app previously faked or self-derived:
      fields, not something this app computes).
 
 WHY CACHED, NOT FETCHED LIVE ON EVERY REQUEST: a single yfinance lookup
-takes ~0.25-0.5s (measured live) — across a 223-symbol universe, even at
+takes ~0.25-0.5s (measured live) — across a 217-symbol universe, even at
 the existing 3-way ingestion concurrency, that's 25+ seconds ADDED to every
 recommendation request, which would directly reintroduce the timeout/
 latency problem already fixed once this session (see alpaca_clients.py's

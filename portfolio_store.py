@@ -228,7 +228,7 @@ def set_news_watch(portfolio_id: str, enabled: bool) -> bool:
     return True
 
 
-def record_proactive_check(portfolio_id: str, entry: Dict[str, Any], keep: int = 30) -> None:
+def record_proactive_check(portfolio_id: str, entry: Dict[str, Any], keep: int = 200) -> None:
     """Appends one mid-day news-watch result (proactive_recal.py) — acted on
     or not — to the portfolio's `proactive_checks`, newest last, capped at
     `keep`. A check that led to a recalibration ALSO shows up in
@@ -386,3 +386,23 @@ def reconcile_portfolio(portfolio_id: str,
         print(f"[portfolio_store] reconcile skipped for {portfolio_id}: {type(e).__name__} (concurrent update)")
         return None
     return upd["log"]
+
+
+_RUN_LOG_COLLECTION = "meridian_run_log"
+_RUN_LOG_DOC = "log"
+
+
+def record_run_log(job: str, status: str, detail: str = "") -> None:
+    """Phase 0: every scheduled run logs started/finished/skipped/
+    source-stale, so a silent stop is visible (scheduler_health.py)."""
+    doc_ref = _get_client().collection(_RUN_LOG_COLLECTION).document(_RUN_LOG_DOC)
+    snap = doc_ref.get()
+    runs = ((snap.to_dict() or {}).get("runs", []) if snap.exists else []) + [
+        {"job": job, "status": status, "detail": str(detail)[:300],
+         "at": datetime.now(timezone.utc).isoformat()}]
+    doc_ref.set({"runs": runs[-200:]})
+
+
+def get_run_log() -> List[Dict[str, Any]]:
+    snap = _get_client().collection(_RUN_LOG_COLLECTION).document(_RUN_LOG_DOC).get()
+    return (snap.to_dict() or {}).get("runs", []) if snap.exists else []
