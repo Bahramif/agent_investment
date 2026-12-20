@@ -23,15 +23,16 @@ works unchanged. Only client construction moves here.
     fast 1024 tokens, overridable), so high-stakes calls think longer even
     though both tiers now use the same model. Thought parts are never returned as
     output; their token count is logged so cost stays visible.
-  * Claude model IDs passed by callers are mapped by tier: anything "opus"
-    or "sonnet" -> the strong Gemini model, anything else (haiku) -> fast.
+  * Claude model IDs passed by callers are mapped by tier: "opus" -> strong
+    (high), "sonnet" -> medium, anything else (haiku) -> fast.
   * A blocked prompt/response maps to stop_reason "refusal" and a cut-off to
     "max_tokens" — callers already treat both as failures and fall back.
 
 Provider selection (environment, read at call time):
   MERIDIAN_LLM_PROVIDER   "gemini" (default) | "anthropic"
-  MERIDIAN_GEMINI_STRONG  default "gemini-3.1-pro-preview" (high tier; verified
-                          accessible on this project — see below)
+  MERIDIAN_GEMINI_STRONG  default "gemini-4-neon" (high tier; Google's named
+                          upgrade path from gemini-3.1-pro-preview — verify
+                          project access at deploy; falls back to medium)
   MERIDIAN_GEMINI_MEDIUM  default "gemini-3.8-flash"
   MERIDIAN_GEMINI_FAST    default "gemini-3.8-flash"
   MERIDIAN_MODEL_HIGH / _MEDIUM / _FAST   Claude-side tier IDs (anthropic provider)
@@ -53,12 +54,13 @@ from typing import Any, Dict, List, Optional
 
 DEFAULT_FAST = "gemini-3.8-flash"
 DEFAULT_MEDIUM = DEFAULT_FAST
-# High tier: the most capable model verified accessible on this project
-# (forced function call + thinking, see below). High-tier calls are rare by
-# design (thesis-breaking judge, recalibration review, daily playbook/
-# reflection, strategic view) and fall back to the medium tier on error, so
-# a preview-model outage never silently skips a decision.
-DEFAULT_STRONG = "gemini-3.1-pro-preview"
+# High tier: Gemini 4 Neon (Nov 2026), Google's named upgrade path from
+# gemini-3.1-pro-preview (which was verified accessible on this project;
+# Neon access to confirm at deploy). High-tier calls are rare by design
+# (thesis-breaking judge, recalibration review, daily playbook/reflection,
+# strategic view) and fall back to the medium tier on error, so a model
+# outage or missing access never silently skips a decision.
+DEFAULT_STRONG = "gemini-4-neon"
 
 # ---- Phase 0 model routing: task difficulty -> tier -> model ---------------
 # fast   = high-volume/low-difficulty (headline screening, tactical view)
@@ -392,7 +394,7 @@ if __name__ == "__main__":
     assert gemini_model_for("claude-sonnet-5") == DEFAULT_MEDIUM
     assert gemini_model_for("gemini-2.5-pro") == "gemini-2.5-pro"
     assert thinking_budget_for(DEFAULT_FAST) == 1024
-    assert DEFAULT_STRONG == "gemini-3.1-pro-preview", "high tier = most capable verified model"
+    assert DEFAULT_STRONG == "gemini-4-neon", "high tier = Gemini 4 Neon"
     assert gemini_model_for("claude-opus-5") == DEFAULT_STRONG
     assert gemini_model_for("claude-sonnet-5") == DEFAULT_MEDIUM == DEFAULT_FAST
     assert gemini_model_for("claude-haiku-4-5") == DEFAULT_FAST

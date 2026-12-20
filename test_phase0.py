@@ -163,7 +163,7 @@ assert llm.tier_for_task("thesis_break_judge") == "high"
 assert llm.tier_for_task("post_mortem") == "high"
 assert llm.model_for_task("thesis_break_judge") == "claude-opus-5"
 assert llm.model_for_task("desk_scoring") == "claude-sonnet-5"
-assert llm.resolved_model_for_task("thesis_break_judge") == "gemini-3.1-pro-preview"
+assert llm.resolved_model_for_task("thesis_break_judge") == "gemini-4-neon"
 assert llm.resolved_model_for_task("headline_screening") == "gemini-3.8-flash"
 os.environ["MERIDIAN_GEMINI_STRONG"] = "gemini-custom-strong"
 assert llm.resolved_model_for_task("thesis_break_judge") == "gemini-custom-strong"
@@ -187,8 +187,8 @@ assert [c["model"] for c in flaky.calls] == ["claude-opus-5", "claude-sonnet-5"]
 assert resp._tier == "medium(fallback)"
 assert llm.usage_summary()["medium(fallback)"]["input_tokens"] >= 10
 je = journal_entry(action="sell", symbol="AAA", thesis="t", citations=[a], source="claude",
-                   model="gemini-3.1-pro-preview", tier="high")
-assert je["model"] == "gemini-3.1-pro-preview" and je["tier"] == "high"
+                   model="gemini-4-neon", tier="high")
+assert je["model"] == "gemini-4-neon" and je["tier"] == "high"
 ok("item 7 model routing: tiers per task, high->medium fallback, journal model/tier, usage accounting")
 
 print("\nAll Phase 0 acceptance tests passed.")
