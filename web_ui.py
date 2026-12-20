@@ -2877,6 +2877,19 @@ PORTFOLIOS_PAGE = """
 PORTFOLIOS_PAGE = PORTFOLIOS_PAGE.replace("<body>", "<body>\n" + TOP_NAV, 1)
 
 
+def _idle_cash_reason(p: Dict[str, Any], cash: float, mtm_value: float,
+                      live: Dict[str, Any]) -> str:
+    """Phase 1: idle cash explained by the T-bill sweep status (SGOV),
+    not a placeholder. Never raises into page rendering."""
+    try:
+        import phase1_wiring
+        q = live.get("SGOV")
+        price = q.get("price") if isinstance(q, dict) else q
+        return phase1_wiring.sweep_status(p, mtm_value, price).get("reason", "")
+    except Exception:
+        return "residue from caps/rounding/vetoed buys; swept to SGOV above reserve"
+
+
 def _mark_to_market(p: Dict[str, Any], live: Dict[str, Any]) -> Dict[str, Any]:
     """Phase 0: a missing live quote is unknown/stale — its value is
     EXCLUDED and flagged, never silently the entry price. `live` values
@@ -2909,7 +2922,7 @@ def _mark_to_market(p: Dict[str, Any], live: Dict[str, Any]) -> Dict[str, Any]:
         "unknown_prices": unknown, "prices_as_of": max(as_ofs) if as_ofs else None,
         "price_feed": "iex",
         "idle_cash_pct": (cash / mtm_value) if mtm_value > 0 else None,
-        "idle_cash_reason": "residue from caps/rounding/vetoed buys; T-bill sweep is Phase 1",
+        "idle_cash_reason": _idle_cash_reason(p, cash, mtm_value, live),
         "return_pct": return_pct,
         # Explicit .get(), not just whatever **p carries: portfolios created
         # before this field existed have NO "estimated_1mo_return" key at
@@ -3342,8 +3355,8 @@ def recalibrate_portfolio(portfolio_id: str, trigger: str = "manual", reason: st
         return {"error": f"Recalibration produced no recommendation "
                          f"(status: {result.get('status')}, risk: {result.get('risk_verdict')})."}
 
-    all_symbols = sorted(set(old_holdings) | set(weights.keys()))
-    new_prices = _live_prices(all_symbols)
+    all_symbols = sorted((set(old_holdings) | set(weights.keys())) - {"SGOV", "BIL"})  # sweep vehicle is cash-like, managed by cash_sweep
+    new_prices = _live_prices(all_symbols + [v for v in ("SGOV", "BIL") if v in old_holdings])
     tc = TradingClient(_ALPACA_API_KEY, _ALPACA_SECRET_KEY, paper=True)
     broker = AlpacaBrokerClient(tc)
 
@@ -3399,6 +3412,14 @@ def recalibrate_portfolio(portfolio_id: str, trigger: str = "manual", reason: st
               "signals": _signals_of(list(weights), notes)},
         next_rebalance_date=next_date,
     )
+    try:  # Phase 1: journal every recalibration decision for grading
+        import phase1_wiring, portfolio_store as _ps
+        phase1_wiring.record_decisions(
+            _ps, phase1_wiring.journal_for_plan(plan, weights, notes, review,
+                                                current_value, trigger),
+            portfolio_id, new_prices)
+    except Exception as e:
+        print(f"[phase1] recalibration journal failed: {e}")
     return {"orders": orders_placed, "errors": errors, "portfolio_value_before": current_value}
 
 
@@ -3570,6 +3591,72 @@ def healthz_route():
         return {"ok": False, "error": str(e)}, 503
 
 
+def _post_mortem_llm():
+    """High-tier (gemini-4-neon) narrative call for the weekly post-mortem,
+    temperature 0. Returns None when no client — template narrative then."""
+    try:
+        import llm
+        client = _claude_client()
+        def call(prompt: str) -> str:
+            resp = client.messages.create(
+                model=llm.model_for_task("post_mortem"), max_tokens=1200,
+                temperature=0, messages=[{"role": "user", "content": prompt}])
+            return "".join(getattr(b, "text", "") for b in resp.content)
+        return call
+    except Exception as e:
+        print(f"[phase1] post-mortem model unavailable: {e}")
+        return None
+
+
+def _broker():
+    from alpaca.trading.client import TradingClient
+    from alpaca_clients import AlpacaBrokerClient
+    return AlpacaBrokerClient(TradingClient(_ALPACA_API_KEY, _ALPACA_SECRET_KEY, paper=True))
+
+
+def _execute_order(portfolio: Dict[str, Any], symbol: str, side: str, qty: int,
+                   price: float, tag: str) -> Dict[str, Any]:
+    """Place one paper order and fold it into the portfolio ledger
+    (holdings + cash), reusing _place_orders' fill handling."""
+    import portfolio_store
+    from datetime import datetime, timezone
+    holdings = dict(portfolio.get("holdings") or {})
+    cur = (holdings.get(symbol) or {}).get("shares", 0)
+    plan = [{"symbol": symbol, "side": side, "qty": int(qty), "price": float(price),
+             "current_shares": cur}]
+    today = datetime.now(timezone.utc).date().isoformat()
+    new_holdings, placed, errors, pending = _place_orders(
+        portfolio["id"], plan, {}, holdings, f"{today}-{tag}", _broker())
+    if errors or not placed:
+        raise RuntimeError(f"order not placed: {errors or 'no fill recorded'}")
+    spent = sum(o["qty"] * o["price"] * (1 if o["side"] == "BUY" else -1) for o in placed)
+    new_cash = max(0.0, float(portfolio.get("cash_remaining", 0.0) or 0.0) - spent)
+    portfolio_store.record_rebalance(
+        portfolio["id"], new_holdings, new_cash, pending,
+        event={"date": today, "at": datetime.now(timezone.utc).isoformat(),
+               "orders": placed, "errors": errors, "trigger": tag,
+               "reason": f"Phase 1 {tag}: {side} {qty} {symbol}"},
+        next_rebalance_date=portfolio.get("next_rebalance_date"))
+    portfolio["holdings"], portfolio["cash_remaining"] = new_holdings, new_cash
+    return {"symbol": symbol, "side": side, "qty": int(qty), "price": float(price)}
+
+
+def _run_cash_sweep(p: Dict[str, Any]) -> Dict[str, Any]:
+    """Phase 1: sweep idle cash above reserve into SGOV (or sell back to
+    restore reserve). Market-hours only, like recalibration."""
+    import phase1_wiring
+    if not _market_open():
+        return {"id": p["id"], "action": "hold", "reason": "market closed"}
+    live = _live_prices(list((p.get("holdings") or {}).keys()) + ["SGOV"])
+    value = _mark_to_market(p, live)["mtm_value"] + float(p.get("cash_remaining", 0.0) or 0.0) * 0
+    plan = phase1_wiring.sweep_plan(p, value, live.get("SGOV"))
+    if plan["action"] in ("buy", "sell") and plan.get("shares"):
+        order = _execute_order(p, plan["vehicle"], plan["action"].upper(),
+                               plan["shares"], live["SGOV"], "cash-sweep")
+        plan["executed"] = order
+    return {"id": p["id"], **plan}
+
+
 @app.route("/portfolios/recalibrate_due", methods=["POST"])
 def recalibrate_due_route():
     """Hit once a day by a real Cloud Scheduler job — finds every OPEN
@@ -3599,9 +3686,25 @@ def recalibrate_due_route():
             results.append({"id": p["id"], "name": p["name"], **r})
         except Exception as e:
             results.append({"id": p["id"], "name": p["name"], "error": str(e)})
+    learning = {}
+    try:  # Phase 1 piggyback: grade matured decisions (+ Fri post-mortem)
+        import phase1_wiring
+        learning = phase1_wiring.grade_and_store(
+            portfolio_store, _daily_closes, llm_call=_post_mortem_llm())
+    except Exception as e:
+        print(f"[phase1] grading failed: {e}")
+        learning = {"error": str(e)}
+    sweeps = []
+    for p in portfolio_store.list_portfolios():  # Phase 1 cash sweep
+        if p.get("status") == "open":
+            try:
+                sweeps.append(_run_cash_sweep(p))
+            except Exception as e:
+                print(f"[phase1] cash sweep failed for {p.get('id')}: {e}")
     _log_run("meridian-daily-recalibrate", "finished" if due else "skipped",
              f"checked {len(due)} due portfolio(s)")
-    return {"checked": len(due), "results": results}
+    return {"checked": len(due), "results": results, "learning": learning,
+            "sweeps": sweeps}
 
 
 # =============================================================================
@@ -3869,6 +3972,95 @@ def _proactive_cfg():
     return load_config(os.path.join(os.path.dirname(os.path.abspath(__file__)), "mandate.yaml"))
 
 
+def _enriched_headlines_many(symbols: List[str], days: int) -> Dict[str, List[Dict[str, Any]]]:
+    """Alpaca articles + EDGAR filings (+ GDELT where news exists) so
+    corroboration sees independent sources. Failure-isolated."""
+    base = _headlines_many(symbols, days)
+    try:
+        import phase1_wiring
+        return phase1_wiring.enrich_headlines(
+            {s: base.get(s, []) for s in symbols}, days=days)
+    except Exception as e:
+        print(f"[phase1] headline enrichment failed: {e}")
+        return base
+
+
+def _run_dip_scans(portfolios: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Phase 1 dip scanner piggybacking the 12:30 news check. Watchlist =
+    top-quality universe names (fallback quality scores) + holdings.
+    Executes within-limit dip buys (deploying swept SGOV first when cash
+    is short); >10% stays awaiting Frank's approval in the journal."""
+    import phase1_wiring, portfolio_store
+    from universe import EQUITIES
+    quality = {sym: q for sym, _path, q in EQUITIES}
+    watchlist = [sym for sym, _path, q in sorted(EQUITIES, key=lambda x: -x[2])[:60]]
+    out = {}
+    for p in portfolios:
+        if p.get("status") != "open":
+            continue
+        live = _live_prices(list((p.get("holdings") or {}).keys()) + ["SGOV"])
+        value = _mark_to_market(p, live)["mtm_value"]
+        def execute(portfolio, decision, _value=value):
+            amount = decision["proposed_weight"] * _value
+            price = decision["trigger"]["price"]
+            qty = int(amount // price)
+            if qty <= 0:
+                return None
+            cash = float(portfolio.get("cash_remaining", 0.0) or 0.0)
+            if cash < qty * price:  # deploy swept cash first
+                import cash_sweep
+                holdings = portfolio.get("holdings") or {}
+                sgov_shares = int((holdings.get("SGOV") or {}).get("shares", 0))
+                deploy = cash_sweep.plan_deploy_for_dip(
+                    qty * price, cash, live.get("SGOV"), sgov_shares)
+                if deploy.get("shares"):
+                    _execute_order(portfolio, "SGOV", "SELL",
+                                   deploy["shares"], live["SGOV"], "dip-deploy")
+            return _execute_order(portfolio, decision["symbol"], "BUY", qty,
+                                  price, "dip-buy")
+        out[p["id"]] = phase1_wiring.run_dip_scan(
+            portfolio_store, p, quotes_fn=_intraday_quotes, closes_fn=_daily_closes,
+            headlines_fn=_headlines_many, quality=quality,
+            watchlist=sorted(set(watchlist) | set(p.get("holdings") or {})),
+            portfolio_value=value, execute_fn=execute)
+    return out
+
+
+@app.route("/learning")
+def learning_route():
+    """Phase 1 learning dashboard: calibration, latest post-mortem, journal."""
+    import portfolio_store
+    try:
+        import phase1_wiring
+        summary = phase1_wiring.learning_summary(portfolio_store)
+    except Exception as e:
+        summary = {"entries": 0, "calibration": {}, "post_mortem": {},
+                   "recent": [], "error": str(e)}
+    return render_template_string(LEARNING_PAGE, s=summary)
+
+
+LEARNING_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<title>Meridian — Learning</title><style>body{font-family:-apple-system,sans-serif;
+max-width:860px;margin:0 auto;padding:32px 16px;color:#0d1117;line-height:1.45}
+table{width:100%;border-collapse:collapse;font-size:.86rem}th,td{text-align:left;
+padding:6px;border-bottom:1px solid #eee}.meta{color:#6a7280;font-size:.86rem}</style>
+</head><body><h1>Learning loop</h1>
+<p class="meta">Phase 1: every decision journaled as a falsifiable prediction,
+graded T+1/5/20/60 vs SPY + equal-weight. Parameter changes need Frank's
+approval — nothing self-applies.</p>
+<p>Journal entries: <b>{{ s.entries }}</b> · Brier:
+<b>{{ s.calibration.brier if s.calibration else '—' }}</b> · graded:
+<b>{{ s.calibration.n if s.calibration else 0 }}</b></p>
+{% if s.post_mortem %}<h2>Weekly post-mortem ({{ s.post_mortem.week }})</h2>
+<p>{{ s.post_mortem.narrative }}</p>{% endif %}
+<h2>Recent decisions</h2><table><tr><th>When</th><th>Action</th><th>Symbol</th>
+<th>Conf.</th><th>Model</th><th>Thesis</th></tr>
+{% for e in s.recent|reverse %}<tr><td>{{ e.at[:16] }}</td><td>{{ e.action }}</td>
+<td>{{ e.symbol or '' }}</td><td>{{ e.confidence if e.confidence is not none else '' }}</td>
+<td>{{ e.model }}</td><td>{{ e.thesis[:120] }}</td></tr>{% endfor %}</table>
+</body></html>"""
+
+
 @app.route("/portfolios/proactive_check", methods=["POST"])
 def proactive_check_route():
     """Hit once mid-day by Cloud Scheduler. PLACES REAL ORDERS for any
@@ -3904,14 +4096,26 @@ def proactive_check_route():
         portfolios.append(p)
     deps = ProactiveDeps(quotes_fn=_intraday_quotes, news_fn=_headlines, recalibrate_fn=recalibrate,
                          record_fn=portfolio_store.record_proactive_check, client_fn=client,
-                         market_open_fn=_market_open, news_many_fn=_headlines_many, series_fn=_daily_closes,
+                         market_open_fn=_market_open, news_many_fn=lambda syms, days: _enriched_headlines_many(syms, days), series_fn=_daily_closes,
                          verdict_load_fn=portfolio_store.get_news_verdicts,
                          verdict_save_fn=portfolio_store.save_news_verdicts)
     results = run_proactive_check(portfolios, cfg, deps, dry_run=dry_run)
+    dip = {}
+    if not dry_run:
+        try:  # Phase 1: journal news-watch decisions + dip scan piggyback
+            import phase1_wiring
+            for r in results:
+                if getattr(r, "journal", None):
+                    phase1_wiring.record_decisions(portfolio_store, r.journal,
+                                                   r.portfolio_id, {})
+            dip = _run_dip_scans(portfolios)
+        except Exception as e:
+            print(f"[phase1] proactive journal/dip failed: {e}")
+            dip = {"error": str(e)}
     _log_run("meridian-proactive-recal", "finished" if results else "skipped",
              f"checked {len(results)} portfolio(s); actions: "
              + ", ".join(sorted({r.action for r in results})))
-    return {"dry_run": dry_run or cfg.dry_run, "checked": len(results),
+    return {"dry_run": dry_run or cfg.dry_run, "checked": len(results), "dip": dip,
             "results": [{"id": r.portfolio_id, "name": r.name, "action": r.action, "reason": r.reason,
                          "source": r.source} for r in results]}
 

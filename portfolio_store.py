@@ -35,6 +35,8 @@ _COLLECTION = "meridian_portfolios"
 _STRATEGIST_COLLECTION = "meridian_strategist"
 _STRATEGIST_DOC = "memory"
 _NEWS_COLLECTION = "meridian_news_verdicts"
+_JOURNAL_COLLECTION = "meridian_decision_journal"
+_POSTMORTEM_COLLECTION = "meridian_post_mortems"
 
 _client = None
 
@@ -240,6 +242,78 @@ def record_proactive_check(portfolio_id: str, entry: Dict[str, Any], keep: int =
         return
     checks = (snap.to_dict() or {}).get("proactive_checks", []) + [entry]
     doc_ref.update({"proactive_checks": checks[-keep:]})
+
+
+# =============================================================================
+# Phase 1 decision journal + post-mortems (learning.py grades these).
+# One document per decision so grading updates never rewrite a whole
+# portfolio doc; id comes from learning.enrich_entry (stable hash), so
+# re-recording the same decision is idempotent.
+# =============================================================================
+def _set_merge(ref: Any, doc: Dict[str, Any]) -> None:
+    try:
+        ref.set(doc, merge=True)
+    except TypeError:  # test fakes without merge support
+        existing = {}
+        snap = ref.get()
+        if getattr(snap, "exists", False):
+            existing = snap.to_dict() or {}
+        ref.set({**existing, **doc})
+
+
+def record_journal_entries(entries: List[Dict[str, Any]]) -> int:
+    """Persist enriched journal entries; returns count written. Entries
+    without an id are skipped (enrich first — an ungradeable record is
+    worse than none)."""
+    col = _get_client().collection(_JOURNAL_COLLECTION)
+    n = 0
+    for e in entries or []:
+        if e.get("id"):
+            _set_merge(col.document(str(e["id"])), e)
+            n += 1
+    return n
+
+
+def list_journal_entries(limit: int = 1000) -> List[Dict[str, Any]]:
+    out = []
+    for snap in _get_client().collection(_JOURNAL_COLLECTION).stream():
+        row = snap.to_dict() or {}
+        row.setdefault("id", snap.id)
+        out.append(row)
+    out.sort(key=lambda r: r.get("at", ""))
+    return out[-limit:]
+
+
+def update_journal_grades(entries: List[Dict[str, Any]]) -> int:
+    """Write back graded entries (grades/mistake_class fields only merge)."""
+    col = _get_client().collection(_JOURNAL_COLLECTION)
+    n = 0
+    for e in entries or []:
+        if e.get("id") and e.get("grades"):
+            _set_merge(col.document(str(e["id"])),
+                       {"grades": e["grades"], "mistake_class": e.get("mistake_class"),
+                        "graded_at": e.get("graded_at")})
+            n += 1
+    return n
+
+
+def save_post_mortem(week: str, report: Dict[str, Any]) -> None:
+    _get_client().collection(_POSTMORTEM_COLLECTION).document(week).set(report)
+
+
+def get_post_mortem(week: str) -> Dict[str, Any]:
+    snap = _get_client().collection(_POSTMORTEM_COLLECTION).document(week).get()
+    return (snap.to_dict() or {}) if snap.exists else {}
+
+
+def latest_post_mortem() -> Dict[str, Any]:
+    rows = []
+    for snap in _get_client().collection(_POSTMORTEM_COLLECTION).stream():
+        row = snap.to_dict() or {}
+        row.setdefault("week", snap.id)
+        rows.append(row)
+    rows.sort(key=lambda r: r.get("week", ""))
+    return rows[-1] if rows else {}
 
 
 # =============================================================================

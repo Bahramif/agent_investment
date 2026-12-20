@@ -40,7 +40,32 @@ so it can be graded later (the learning system builds on this in Phase 1+).
 - No silent stale data: a missing quote renders unknown/stale and is
   excluded from value, never shown at entry price.
 - Per-verdict confidence (no collapsed headline number); idle cash % and
-  its reason are shown (T-bill sweep is Phase 1).
+  its reason are shown.
+
+## Phase 1 learning loop
+
+- **Decision journal + grading** (`learning.py`): every buy/sell/hold/veto/
+  approval/dip decision is a falsifiable prediction (thesis, citations,
+  features, horizon, confidence, sizing, rejected alternatives, model+tier),
+  graded T+1/5/20/60 vs SPY + equal-weight, holds/vetoes included.
+  Calibration (reliability bins, Brier) by model/tier/action; 9-class mistake
+  taxonomy; Friday weekly post-mortem (high tier, gemini-4-neon); Tier A
+  memory retrieval of past graded decisions. Parameter changes are
+  shadow-evaluated proposals only — Frank approves, nothing self-applies,
+  no online fine-tuning. Dashboard: `/learning`.
+- **Corroboration sources** (`sources.py`): SEC EDGAR material filings +
+  GDELT (free second source) merged into Alpaca evidence, rate-limited,
+  failure-isolated. Set `MERIDIAN_EDGAR_UA` to a real contact before
+  production use; `MERIDIAN_EVIDENCE_ENRICH=0` disables enrichment.
+- **Dip-buying scanner** (`dip_scanner.py`): quality watchlist, broad-selloff
+  gate (SPY ≤ −1%), drop ≥3% and ≥2 sigmas, trend intact, thesis-breaking
+  news vetoes, uncorroborated alarm passes, >10% needs Frank's approval,
+  5-day cooldown, max 3/run. Piggybacks the 12:30 news check — no new
+  scheduler; headlines fetched only for triggered names.
+- **Cash sweep** (`cash_sweep.py`): idle cash above a 5% dip reserve swept
+  to SGOV (BIL alt) after the 15:45 recalibration; dip buys deploy swept
+  cash first. Sweep vehicle is cash-like and excluded from recalibration
+  targets. All hooks failure-isolated: learning errors never block trades.
 
 ## Tests
 
