@@ -1412,6 +1412,16 @@ ABOUT_PAGE = """
         sector moves unusually for it (2 of its own daily sigmas, up or down) and the model judges that a
         real change in its outlook, the whole portfolio is re-ranked by the same rules as a scheduled
         recalibration. This counts toward the same limit of two early trades in 30 days.</li>
+      <li><b>Event-driven recalibration:</b> the news watch, dip scanner and cash sweep can each
+        escalate to a full recalibration when needed — a sector re-rank deferred by a sale, several
+        simultaneous exits, a broad dip dislocation (2+ qualified names, 8%+ qualified weight, or a
+        qualified name down 6%+), or idle cash at 15%+ of the portfolio — even if the portfolio is
+        on manual cadence and even with a scheduled recalibration coming. Guardrails: market hours
+        only, at most two early recalibrations in 30 days, five days between event recalibrations,
+        a trigger that fires the day the portfolio already recalibrated queues for the next trading
+        day instead of being dropped, and a plan containing a single order over 10% of portfolio
+        value waits for the owner's approval. Every fired, queued or blocked trigger is journaled
+        and graded like any other decision.</li>
       <li>Every order is reviewed before it is placed: hard checks and the AI reviewer can block a
         buy, on every trigger, and never block a sell</li>
       <li>Closing a portfolio sells every real holding and removes it from the Portfolio tab's
@@ -3476,6 +3486,28 @@ def approve_proactive_route(portfolio_id: str):
     return portfolio_detail(portfolio_id, notice=result.get("error"))
 
 
+
+@app.route("/portfolios/<portfolio_id>/approve_event_recalibration", methods=["POST"])
+def approve_event_recalibration_route(portfolio_id: str):
+    """Frank approves a queued event recalibration whose plan contained a
+    single order over 10% of portfolio value. Admin session + CSRF; the
+    queue is cleared first so it can only be approved once."""
+    blocked = _require_admin_csrf()
+    if blocked:
+        return blocked
+    import portfolio_store
+    p = portfolio_store.get_portfolio(portfolio_id)
+    pending = (p or {}).get("pending_event_recalibration") or None
+    if not pending or not pending.get("awaiting_approval"):
+        return portfolio_detail(portfolio_id,
+                                notice="No event recalibration awaiting approval.")
+    portfolio_store.set_pending_event_recalibration(portfolio_id, None)
+    result = recalibrate_portfolio(
+        portfolio_id, trigger=f"event:{pending.get('kind', 'event')}",
+        reason=f"Approved by Frank: {pending.get('reason', '')}")
+    return portfolio_detail(portfolio_id, notice=result.get("error"))
+
+
 RECALIBRATE_PREVIEW_PAGE = """
 <!doctype html>
 <html>
@@ -3677,6 +3709,50 @@ def _run_cash_sweep(p: Dict[str, Any]) -> Dict[str, Any]:
     return {"id": p["id"], **plan}
 
 
+
+def _event_recal_cfg():
+    from event_recal import load_config
+    return load_config(os.path.join(os.path.dirname(os.path.abspath(__file__)), "mandate.yaml"))
+
+
+def _run_event_recalibration(p: Dict[str, Any], signals, dry_run: bool = False) -> Dict[str, Any]:
+    """Event-driven recalibration (event_recal.py): news/dip/sweep signals
+    escalate to a full recalibration even at manual cadence. Consumes a
+    queued trigger first when one exists. Failure-isolated by callers."""
+    import event_recal, phase1_wiring, portfolio_store
+    from datetime import datetime, timezone
+    fresh = portfolio_store.get_portfolio(p["id"]) or p
+    cfg = _event_recal_cfg()
+    checks = fresh.get("proactive_checks") or []
+    pending_approval = bool(checks and (checks[-1].get("review") or {}).get("pending_approval"))
+    holdings = fresh.get("holdings") or {}
+    journal_symbol = max(holdings, key=lambda s: float((holdings[s] or {}).get("cost") or 0),
+                         default=None)
+    kwargs = dict(
+        market_open=_market_open(), pending_approval=pending_approval,
+        recalibrate_fn=lambda pid, trigger, reason: recalibrate_portfolio(
+            pid, trigger=trigger, reason=reason),
+        preview_fn=lambda pid: recalibrate_portfolio(pid, trigger="event:preview",
+                                                     dry_run=True),
+        queue_fn=portfolio_store.set_pending_event_recalibration,
+        journal_symbol=journal_symbol)
+    today = datetime.now(timezone.utc).date()
+    if fresh.get("pending_event_recalibration") and not dry_run:
+        decision = event_recal.consume_queued(fresh, cfg, today, **kwargs)
+    else:
+        decision = event_recal.evaluate_and_maybe_recalibrate(
+            fresh, signals, cfg, today, dry_run=dry_run, **kwargs)
+    if decision.journal and not dry_run:
+        try:
+            phase1_wiring.record_decisions(portfolio_store, decision.journal,
+                                           fresh["id"], {})
+        except Exception as e:
+            print(f"[event_recal] journal failed for {fresh.get('id')}: {e}")
+    return {"id": fresh["id"], "outcome": decision.outcome,
+            "reason": decision.reason,
+            "signal": (decision.signal or {}).get("kind")}
+
+
 @app.route("/portfolios/recalibrate_due", methods=["POST"])
 def recalibrate_due_route():
     """Hit once a day by a real Cloud Scheduler job — finds every OPEN
@@ -3714,6 +3790,35 @@ def recalibrate_due_route():
     except Exception as e:
         print(f"[phase1] grading failed: {e}")
         learning = {"error": str(e)}
+    # Event-driven recalibration: a queued trigger fires here if the
+    # scheduled recalibration didn't already satisfy it today; large idle
+    # cash escalates to recalibration before the sweep parks the rest.
+    event_recal = []
+    due_ids = {p["id"] for p in due}
+    for p in portfolio_store.list_portfolios():
+        if p.get("status") != "open":
+            continue
+        try:
+            if p["id"] in due_ids and p.get("pending_event_recalibration"):
+                portfolio_store.set_pending_event_recalibration(p["id"], None)
+                event_recal.append({"id": p["id"], "outcome": "satisfied",
+                                    "reason": "scheduled recalibration satisfied "
+                                              "the queued event trigger"})
+                continue
+            if p.get("pending_event_recalibration"):
+                event_recal.append(_run_event_recalibration(p, []))
+                continue
+            live = _live_prices(list((p.get("holdings") or {}).keys()) + ["SGOV"])
+            value = _mark_to_market(p, live)["mtm_value"]
+            import event_recal as _er
+            signal = _er.sweep_signal(float(p.get("cash_remaining") or 0.0),
+                                      value, _event_recal_cfg())
+            if signal:
+                event_recal.append(_run_event_recalibration(p, [signal]))
+        except Exception as e:
+            print(f"[event_recal] due-run check failed for {p.get('id')}: {e}")
+            event_recal.append({"id": p.get("id"), "outcome": "error",
+                                "reason": str(e)})
     sweeps = []
     for p in portfolio_store.list_portfolios():  # Phase 1 cash sweep
         if p.get("status") == "open":
@@ -3729,7 +3834,7 @@ def recalibrate_due_route():
              f"journal entries {learning.get('entries', '?')}, "
              f"graded {learning.get('graded', '?')}")
     return {"checked": len(due), "results": results, "learning": learning,
-            "sweeps": sweeps}
+            "event_recalibration": event_recal, "sweeps": sweeps}
 
 
 # =============================================================================
@@ -4137,10 +4242,33 @@ def proactive_check_route():
         except Exception as e:
             print(f"[phase1] proactive journal/dip failed: {e}")
             dip = {"error": str(e)}
+    # Event-driven recalibration: sector re-rank deferred by a sale,
+    # multiple exits, or a broad dip dislocation escalate to a full
+    # recalibration (queued if today already recalibrated). Works at
+    # manual cadence; scheduled cadence remains the backstop.
+    event_recal = {}
+    try:
+        import event_recal as _er
+        ecfg = _event_recal_cfg()
+        by_id = {p["id"]: p for p in portfolios}
+        for r in results:
+            p = by_id.get(r.portfolio_id)
+            if not p or p.get("status") != "open":
+                continue
+            signals = [_er.news_signal(getattr(r, "review", None), r.action, ecfg),
+                       _er.dip_signal((dip.get(r.portfolio_id) or {}).get("decisions")
+                                      or [], ecfg)]
+            if any(signals) or p.get("pending_event_recalibration"):
+                event_recal[r.portfolio_id] = _run_event_recalibration(
+                    p, signals, dry_run=dry_run or cfg.dry_run)
+    except Exception as e:
+        print(f"[event_recal] proactive escalation failed: {e}")
+        event_recal = {"error": str(e)}
     _log_run("meridian-proactive-recal", "finished" if results else "skipped",
              f"checked {len(results)} portfolio(s); actions: "
              + ", ".join(sorted({r.action for r in results})))
     return {"dry_run": dry_run or cfg.dry_run, "checked": len(results), "dip": dip,
+            "event_recalibration": event_recal,
             "results": [{"id": r.portfolio_id, "name": r.name, "action": r.action, "reason": r.reason,
                          "source": r.source} for r in results]}
 
@@ -4341,6 +4469,22 @@ PORTFOLIO_DETAIL_PAGE = """
     {% endfor %}
   </table>
   </div>
+  {% endif %}
+
+  {% if p.pending_event_recalibration %}
+  <h2>Event recalibration</h2>
+  <p class="meta-row">{{ p.pending_event_recalibration.reason }}
+    (queued {{ p.pending_event_recalibration.queued_at }}, expires
+    {{ p.pending_event_recalibration.expires_at }})</p>
+  {% if p.pending_event_recalibration.awaiting_approval %}
+  <form method="post" action="/portfolios/{{ p.id }}/approve_event_recalibration"
+        onsubmit="return confirm('Approve the event recalibration now (paper orders, includes an order over 10% of portfolio value)?');">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button type="submit" style="background:#0d1117;color:#fff;border:none;font-size:0.85rem;
+            padding:8px 16px;border-radius:8px;cursor:pointer;font-weight:600;">
+      Approve event recalibration</button>
+  </form>
+  {% endif %}
   {% endif %}
 
   {% if p.proactive_checks %}

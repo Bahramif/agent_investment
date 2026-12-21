@@ -150,3 +150,22 @@ evaluation:
   ai_review: true            # Gemini review (grade A-F + per-order verdicts)
   ai_veto: true              # its "object" (and "concern" on an F plan) blocks the BUY
   track_record_min_trades: 30  # the reviewer sees a track-record line only with this many graded trades
+
+# =============================================================================
+# event_recalibration: news watch / dip scanner / cash sweep escalate to a
+# FULL recalibration when needed, even at manual (0) cadence and even with a
+# scheduled recalibration coming (Frank, Dec 21, 2026). Guardrails: cooldown,
+# shared early-trade cap, market-hours only, same-day triggers queue for the
+# next trading day, >10% single orders wait for Frank's approval.
+# =============================================================================
+event_recalibration:
+  enabled: true
+  news_min_exits: 2               # simultaneous exits that re-rank the whole book
+  dip_min_qualified: 2            # qualified dip names that escalate
+  dip_min_total_weight: 0.08      # ...or qualified dip weight at/above this share
+  dip_single_drop_pct: 0.06       # ...or one qualified name down at least this much
+  sweep_idle_pct: 0.15            # idle cash at/above this share escalates...
+  sweep_min_amount: 1000          # ...and at least this many dollars
+  cooldown_days: 5                # min days between event recalibrations
+  max_event_per_30d: 2            # event+proactive early recalibrations per 30 days
+  queue_expiry_days: 5            # queued triggers older than this are dropped
