@@ -128,6 +128,11 @@ ACTION_DIRECTION: Dict[str, Tuple[str, int]] = {
     # proactive_recal: held position NOT sold on a single uncorroborated
     # headline — keeping the exposure is the decision being graded.
     "hold_pending_corroboration": ("hold", 1),
+    # event_recal: full recalibration fired/queued on a news/dip/sweep
+    # event — keeping/re-ranking exposure is the decision graded; the pass
+    # is its mirror (guardrail said wait).
+    "event_recalibration": ("hold", 1),
+    "event_recalibration_pass": ("hold", 1),
 }
 
 

@@ -271,7 +271,9 @@ def run_dip_scan(store: Any, portfolio: Dict[str, Any], *, quotes_fn: Callable,
                      portfolio.get("id", ""), prices)
     return {"scanned": len(candidates), "spy_day_change": spy_change,
             "decisions": [{"symbol": d["symbol"], "action": d["action"],
-                           "reason": d.get("reason", "")} for d in decisions],
+                           "reason": d.get("reason", ""),
+                           "proposed_weight": d.get("proposed_weight"),
+                           "trigger": d.get("trigger") or {}} for d in decisions],
             "executed": executed}
 
 

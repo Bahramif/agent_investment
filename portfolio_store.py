@@ -230,6 +230,16 @@ def set_news_watch(portfolio_id: str, enabled: bool) -> bool:
     return True
 
 
+def set_pending_event_recalibration(portfolio_id: str, pending) -> None:
+    """Persist/clear a queued event-driven recalibration trigger
+    (event_recal.py). None clears it (satisfied, expired, or approved)."""
+    doc_ref = _get_client().collection(_COLLECTION).document(portfolio_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        return
+    doc_ref.update({"pending_event_recalibration": pending})
+
+
 def record_proactive_check(portfolio_id: str, entry: Dict[str, Any], keep: int = 200) -> None:
     """Appends one mid-day news-watch result (proactive_recal.py) — acted on
     or not — to the portfolio's `proactive_checks`, newest last, capped at
