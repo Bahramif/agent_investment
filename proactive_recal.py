@@ -800,7 +800,10 @@ def _evaluate(p, cfg, deps, today, book, dry_run, ev, trig, pool) -> CheckResult
                  for r in ev["holdings"] if r["headlines"]]
     rows_by_sym = {r["symbol"]: r for r in ev["holdings"]}
     if not with_news and not ev["triggers"]:
-        return CheckResult(pid, name, "hold", "quiet: no headlines on any holding and no flags", triggers=trig)
+        reason = "quiet: no headlines on any holding and no flags"
+        return CheckResult(pid, name, "hold", reason, triggers=trig,
+                           journal=_journal_for({"reason": reason}, sorted(rows_by_sym),
+                                                rows_by_sym, "hold"))
 
     source = "claude"
     if with_news:
@@ -855,14 +858,24 @@ def _evaluate(p, cfg, deps, today, book, dry_run, ev, trig, pool) -> CheckResult
         shown_conf = review.get("confidences") or {}
         if shown_conf and max(shown_conf.values()) < cfg.min_confidence:
             reason = f"confidence {max(shown_conf.values()):.2f} below {cfg.min_confidence:.2f}: {reason}"
-        return CheckResult(pid, name, "hold", reason, source, review, trig)
+        return CheckResult(pid, name, "hold", reason, source, review, trig,
+                           journal=_journal_for({**review, "reason": reason},
+                                                sorted(rows_by_sym), rows_by_sym, "hold"))
 
     if not stops and not news_exits:            # a sector-wide re-rank: the same rules as a scheduled recalibration
         reason = f"{reason} Re-ranking on the move in {', '.join(sorted(rerank))}."
         held_back = news_limit_reason(p, cfg, today)
         if held_back:
-            return CheckResult(pid, name, "flagged", f"{reason} (not traded: {held_back})", source, review, trig)
-        return _trade(pid, name, p, cfg, deps, today, dry_run, reason, source, review, trig, [])
+            held_reason = f"{reason} (not traded: {held_back})"
+            return CheckResult(pid, name, "flagged", held_reason, source, review, trig,
+                               journal=_journal_for({**review, "reason": held_reason},
+                                                    sorted(rows_by_sym), rows_by_sym, "hold"))
+        res = _trade(pid, name, p, cfg, deps, today, dry_run, reason, source, review, trig, [])
+        if not res.journal:
+            res.journal = _journal_for({**review, "reason": res.reason}, sorted(rows_by_sym),
+                                       rows_by_sym,
+                                       "hold" if res.action == "flagged" else res.action)
+        return res
 
     stop_text = "; ".join(t["text"] for t in ev["triggers"] if t["kind"] == "stop")
     if stops:
@@ -870,8 +883,11 @@ def _evaluate(p, cfg, deps, today, book, dry_run, ev, trig, pool) -> CheckResult
     held_back = news_limit_reason(p, cfg, today) if news_exits else None
     if held_back:                               # news has used its limit; a stop still acts
         if not stops:
-            return CheckResult(pid, name, "flagged", f"{reason} Would sell: {', '.join(news_exits)}. "
-                                                     f"(not traded: {held_back})", source, review, trig)
+            held_reason = (f"{reason} Would sell: {', '.join(news_exits)}. "
+                           f"(not traded: {held_back})")
+            return CheckResult(pid, name, "flagged", held_reason, source, review, trig,
+                               journal=_journal_for({**review, "reason": held_reason},
+                                                    news_exits, rows_by_sym, "veto"))
         reason = f"{reason} (news exits {', '.join(news_exits)} not traded: {held_back})"
         news_exits = []
     exits = sorted(set(stops) | set(news_exits))
@@ -904,8 +920,9 @@ def _evaluate(p, cfg, deps, today, book, dry_run, ev, trig, pool) -> CheckResult
                                source, review, trig,
                                journal=_journal_for(review, exits, rows_by_sym, "awaiting_approval"))
     res = _trade(pid, name, p, cfg, deps, today, dry_run, reason, source, review, trig, exits)
-    res.journal = _journal_for(review, exits, rows_by_sym,
-                               "sell" if res.action == "recalibrated" else res.action)
+    res.journal = _journal_for({**review, "reason": res.reason}, exits, rows_by_sym,
+                               "sell" if res.action == "recalibrated"
+                               else "veto" if res.action == "flagged" else res.action)
     return res
 
 
@@ -922,11 +939,18 @@ def _journal_for(review, symbols, rows_by_sym, action) -> List[Dict[str, Any]]:
                 citations=[cite] if cite else [],
                 scores={"weight": row.get("weight"), "day_change": row.get("day_change"),
                         "since_entry": row.get("since_entry")},
-                predicted_outcome="avoid further thesis-driven loss" if action == "sell" else action,
+                predicted_outcome=("avoid further thesis-driven loss" if action in ("sell", "veto")
+                                   else "held position does not underperform SPY over horizon"
+                                   if action.startswith("hold") else action),
                 horizon_days=20,
                 confidence=(review.get("confidences") or {}).get(sym),
-                sizing_rationale=f"full exit of {row.get('weight', 0):.1%} position" if row.get("weight") else "",
-                rejected_alternatives=["hold"] if action == "sell" else ["sell immediately"],
+                sizing_rationale=(f"full exit of {row.get('weight', 0):.1%} position"
+                                  if action == "sell" and row.get("weight")
+                                  else f"keep {row.get('weight', 0):.1%} position unchanged"
+                                  if row.get("weight") else ""),
+                rejected_alternatives=(["hold"] if action == "sell"
+                                       else ["sell immediately"] if action.startswith("hold")
+                                       else ["execute the proposed trade now"]),
                 source="claude" if cite else "rules",
                 model=review.get("model", ""), tier=review.get("tier", "high")))
         except ValueError as e:

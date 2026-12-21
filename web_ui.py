@@ -3647,13 +3647,33 @@ def _run_cash_sweep(p: Dict[str, Any]) -> Dict[str, Any]:
     import phase1_wiring
     if not _market_open():
         return {"id": p["id"], "action": "hold", "reason": "market closed"}
-    live = _live_prices(list((p.get("holdings") or {}).keys()) + ["SGOV"])
-    value = _mark_to_market(p, live)["mtm_value"] + float(p.get("cash_remaining", 0.0) or 0.0) * 0
+    live = _live_prices(list((p.get("holdings") or {}).keys()) + ["SGOV", "SPY"])
+    value = _mark_to_market(p, live)["mtm_value"]
     plan = phase1_wiring.sweep_plan(p, value, live.get("SGOV"))
     if plan["action"] in ("buy", "sell") and plan.get("shares"):
         order = _execute_order(p, plan["vehicle"], plan["action"].upper(),
                                plan["shares"], live["SGOV"], "cash-sweep")
         plan["executed"] = order
+        # Phase 1: an executed sweep is a decision — journal it like any
+        # other trade (failure-isolated: never undo a fill over the journal).
+        try:
+            import portfolio_store
+            from evidence import journal_entry
+            entry = journal_entry(
+                action=plan["action"], symbol=plan["vehicle"],
+                thesis=plan.get("rationale") or plan.get("reason", ""),
+                scores={"price": live.get("SGOV"), "amount": plan.get("amount"),
+                        "idle_cash_after": plan.get("idle_cash_after")},
+                predicted_outcome="swept cash earns T-bill yield with negligible drawdown vs idle cash",
+                horizon_days=20, confidence=0.9,
+                sizing_rationale=plan.get("reason", ""),
+                rejected_alternatives=["leave idle cash unswept"],
+                source="rules", model="", tier="rules")
+            phase1_wiring.record_decisions(
+                portfolio_store, [entry], p["id"],
+                {"SGOV": live.get("SGOV"), "SPY": live.get("SPY")})
+        except Exception as e:
+            print(f"[phase1] sweep journal failed for {p.get('id')}: {e}")
     return {"id": p["id"], **plan}
 
 
@@ -3701,8 +3721,13 @@ def recalibrate_due_route():
                 sweeps.append(_run_cash_sweep(p))
             except Exception as e:
                 print(f"[phase1] cash sweep failed for {p.get('id')}: {e}")
-    _log_run("meridian-daily-recalibrate", "finished" if due else "skipped",
-             f"checked {len(due)} due portfolio(s)")
+    swept = [s for s in sweeps if s.get("executed")]
+    _log_run("meridian-daily-recalibrate",
+             "finished" if (due or swept or learning.get("graded")) else "skipped",
+             f"checked {len(due)} due portfolio(s); "
+             f"sweeps executed {len(swept)}/{len(sweeps)}; "
+             f"journal entries {learning.get('entries', '?')}, "
+             f"graded {learning.get('graded', '?')}")
     return {"checked": len(due), "results": results, "learning": learning,
             "sweeps": sweeps}
 
