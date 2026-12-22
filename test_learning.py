@@ -84,6 +84,9 @@ assert e1["id"] == e2["id"] and e1["id"].startswith("dec_"), (e1["id"], e2["id"]
 assert "id" not in raw, "input must not be mutated"
 assert e1["benchmarks"] == {"SPY": 500.0} and e1["grades"] == {}
 assert e1["entry_date"] == "2026-01-05" and e1["portfolio_id"] == "p1"
+named = enrich_entry(raw, portfolio_id="p1", portfolio_name="Tech")
+assert named["portfolio_name"] == "Tech" and named["id"] == e1["id"], \
+    "portfolio_name is a display label, not part of decision identity"
 other = enrich_entry({**raw, "thesis": "different"}, portfolio_id="p1")
 assert other["id"] != e1["id"]
 for action, direction, sign in [
@@ -201,6 +204,37 @@ edge = calibration([graded(1.0, "correct", brier=0.0)])
 assert {b["label"]: b for b in edge["bins"]}["0.9-1.0"]["n"] == 1, "1.0 in top bin"
 assert calibration([])["brier"] is None and calibration([])["n_graded"] == 0
 ok("calibration: reliability bins, Brier math, by model/tier/action breakdowns")
+
+# --- Duplicate predictions: one shared verdict, two portfolios ---------------
+# Dec 22, 2026 live: AMAT held in both checked portfolios journaled two
+# identical hold predictions (same shared NewsBook verdict). Both records
+# stay; aggregate statistics count the prediction once.
+amat_a = {**graded(0.85, "incorrect", symbol="AMAT", action="hold",
+                   signed=-0.04, brier=0.7225),
+          "portfolio_id": "p1", "portfolio_name": "Oct 30- AI+Industry",
+          "thesis": "portfolio A reason string", "predicted_outcome": "hold vs SPY"}
+amat_b = {**amat_a, "id": "dec_amat_other_portfolio", "portfolio_id": "p2",
+          "portfolio_name": "Other", "thesis": "portfolio B reason string"}
+other = graded(0.95, "correct", symbol="CSX", action="hold", brier=0.0025)
+dup_cal = calibration([amat_a, amat_b, other])
+assert dup_cal["n_entries"] == 3 and dup_cal["n_graded"] == 2, dup_cal
+assert dup_cal["n_duplicates_collapsed"] == 1, dup_cal
+assert abs(dup_cal["brier"] - (0.7225 + 0.0025) / 2) < 1e-9, dup_cal["brier"]
+# A re-judged verdict (different confidence) is a different prediction.
+rejudged = {**amat_b, "id": "dec_amat_rejudged", "confidence": 0.7,
+            "grades": {"20": {**amat_b["grades"]["20"], "brier": 0.49}}}
+assert calibration([amat_a, rejudged])["n_graded"] == 2
+# The min-samples gate and memory retrieval dedupe the same way.
+few_dup = [graded(0.8, "correct", at=f"2026-01-{6 + i:02d}T20:45:00+00:00")
+           for i in range(5)]
+few_dup.append({**few_dup[0], "id": "dec_dup", "portfolio_id": "p2"})
+assert propose_parameter_change("min_confidence", 0.5, 0.7,
+                                few_dup)["n_graded"] == 5
+mem_dup = [graded(0.8, "correct", symbol="AAA", action="buy"),
+           {**graded(0.8, "correct", symbol="AAA", action="buy"),
+            "id": "dec_mem_dup", "portfolio_id": "p2"}]
+assert len(retrieve_memories(mem_dup, symbol="AAA", k=2)) == 1
+ok("duplicate predictions: cross-portfolio records kept, counted once in aggregates")
 
 # --- Mistake taxonomy -----------------------------------------------------------
 assert len(MISTAKE_TAXONOMY) == 9 and all(MISTAKE_TAXONOMY.values())

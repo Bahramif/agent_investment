@@ -94,6 +94,16 @@ Grading conventions (chosen once, documented, applied everywhere)
     entry bar (and on/before ``today`` when given). Insufficient bars mean
     *no grade*, never an extrapolated one. A history whose nearest bar is
     far from the entry date is treated as the wrong history, not graded.
+  * One journal record per portfolio decision, but one *sample* per unique
+    prediction in aggregate statistics. The news watch shares one verdict
+    per stock per day across portfolios (``proactive_recal.NewsBook``), so a
+    symbol held in two portfolios (AMAT, Dec 22 2026) journals two hold
+    records with the same confidence/prediction and — grading being a
+    function of symbol/action/date — identical grades. Both records stay
+    (each is that portfolio's auditable decision, with its own weight), but
+    calibration/Brier, post-mortem counts, memory retrieval and the
+    min-samples gate collapse exact duplicate predictions (see
+    ``_prediction_key``) so one shared judgment is not double-weighted.
 """
 
 from __future__ import annotations
@@ -262,6 +272,51 @@ def _selected_grade(entry: Dict[str, Any],
     return items[-1][1]
 
 
+def _prediction_key(entry: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Identity of the *prediction* an entry makes, ignoring which
+    portfolio recorded it.
+
+    Two entries with the same key are the same judgment recorded twice —
+    e.g. AMAT held in two portfolios on Dec 22, 2026: the news watch shares
+    one verdict per stock per day across portfolios, so both hold records
+    carry the same confidence, citations and predicted outcome, and grading
+    (a function of symbol/action/date) gives them identical grades. Thesis
+    text and position weight are deliberately excluded: the thesis string
+    joins that portfolio's other holdings' reasons and the weight is
+    portfolio-specific, so neither distinguishes the prediction. Entries
+    with no symbol never collapse — a portfolio-level event is its own
+    decision. A re-judged verdict (new headlines, different confidence or
+    citations) has a different key and still counts separately."""
+    symbol = entry.get("symbol")
+    if not symbol:
+        return ("__unique__", entry.get("id") or id(entry))
+    day = _entry_date(entry)
+    cites = tuple(sorted(
+        (str(c.get("headline") or ""), str(c.get("url") or ""))
+        if isinstance(c, dict) else (str(c), "")
+        for c in (entry.get("citations") or [])))
+    return (day.isoformat() if day else str(entry.get("at") or "")[:10],
+            str(symbol).upper(), str(entry.get("action") or "").lower(),
+            _confidence(entry), entry.get("horizon_days"),
+            str(entry.get("predicted_outcome") or ""),
+            str(entry.get("source") or ""), str(entry.get("model") or ""),
+            str(entry.get("tier") or ""), cites)
+
+
+def _dedupe_pairs(pairs: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]]
+                  ) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """First (entry, grade) per unique prediction, order preserved."""
+    seen = set()
+    out = []
+    for entry, grade in pairs:
+        key = _prediction_key(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((entry, grade))
+    return out
+
+
 def _mean(values: Sequence[float]) -> Optional[float]:
     vals = [v for v in values if v is not None]
     return sum(vals) / len(vals) if vals else None
@@ -297,18 +352,24 @@ def _stable_id(entry: Dict[str, Any], portfolio_id: Any) -> str:
 
 def enrich_entry(entry: Dict[str, Any], *, entry_price: Optional[float] = None,
                  benchmark_prices: Optional[Dict[str, float]] = None,
-                 portfolio_id: Optional[str] = None) -> Dict[str, Any]:
+                 portfolio_id: Optional[str] = None,
+                 portfolio_name: Optional[str] = None) -> Dict[str, Any]:
     """Copy of a journal entry, ready for later grading.
 
     Adds: ``id`` (stable hash; an existing id is kept), ``entry_price``,
     ``benchmarks`` (e.g. {"SPY": ..., "equal_weight": ...}), ``direction``
     and ``direction_sign`` inferred from the action, ``portfolio_id``,
+    ``portfolio_name`` (display label so the same symbol held in two
+    portfolios is distinguishable on /learning; deliberately NOT part of
+    the stable id — renaming a portfolio must not mint a new decision),
     ``entry_date`` and ``grades`` ({} for a fresh entry; existing grades are
     preserved so re-enriching never destroys evidence). The input is not
     mutated. Non-positive prices are a caller bug and raise."""
     out = copy.deepcopy(entry)
     pid = portfolio_id if portfolio_id is not None else out.get("portfolio_id")
     out["portfolio_id"] = pid
+    pname = portfolio_name if portfolio_name is not None else out.get("portfolio_name")
+    out["portfolio_name"] = str(pname)[:120] if pname else None
     out["id"] = out.get("id") or _stable_id(out, pid)
 
     price = _float_or_none(entry_price if entry_price is not None
@@ -501,9 +562,19 @@ def grade_journal(entries: Sequence[Dict[str, Any]],
         updated.append(grade_entry(entry, history, benchmark_histories,
                                    equal_weight_history, today,
                                    horizons=horizons, neutral_band=neutral_band))
+    # Every record is graded above; aggregate counts collapse duplicate
+    # predictions (same shared verdict recorded by two portfolios) so one
+    # judgment is one sample. n_entries/n_graded stay record counts.
+    unique = []
+    seen_keys = set()
+    for e in updated:
+        key = _prediction_key(e)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique.append(e)
     by_horizon: Dict[str, Dict[str, Any]] = {}
     for horizon in horizons:
-        grades = [e["grades"][str(int(horizon))] for e in updated
+        grades = [e["grades"][str(int(horizon))] for e in unique
                   if str(int(horizon)) in (e.get("grades") or {})]
         by_horizon[str(int(horizon))] = {
             "n": len(grades),
@@ -518,6 +589,8 @@ def grade_journal(entries: Sequence[Dict[str, Any]],
         "n_entries": len(updated),
         "n_graded": sum(1 for e in updated if e.get("grades")),
         "n_ungraded": sum(1 for e in updated if not e.get("grades")),
+        "n_unique_predictions": len(unique),
+        "n_duplicates_collapsed": len(updated) - len(unique),
         "by_horizon": by_horizon,
         "calibration": calibration(updated),
     }
@@ -566,12 +639,17 @@ def calibration(entries: Sequence[Dict[str, Any]],
     1.0. ``accuracy`` is correct / (correct + incorrect) — neutrals are
     reported, not counted as half-right — while the Brier score includes
     neutrals at y=0.5. Entries without confidence count toward n and
-    accuracy but not toward bins/Brier."""
+    accuracy but not toward bins/Brier. Duplicate predictions — the same
+    shared verdict journaled by two portfolios holding the symbol — count
+    once (``_prediction_key``); ``n_duplicates_collapsed`` says how many
+    records that removed, and ``n_entries`` stays the record count."""
     pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     for entry in entries or []:
         grade = _selected_grade(entry, horizon)
         if grade is not None:
             pairs.append((entry, grade))
+    n_pairs = len(pairs)
+    pairs = _dedupe_pairs(pairs)
 
     bins: List[Dict[str, Any]] = []
     for lo, hi in _CALIBRATION_BINS:
@@ -598,6 +676,7 @@ def calibration(entries: Sequence[Dict[str, Any]],
         "n_entries": len(entries or []),
         "n_graded": len(pairs),
         "n": len(pairs),
+        "n_duplicates_collapsed": n_pairs - len(pairs),
         "n_with_confidence": sum(1 for e, _g in pairs if _confidence(e) is not None),
         "correct": correct, "incorrect": incorrect,
         "neutral": len(pairs) - correct - incorrect,
@@ -771,8 +850,10 @@ def weekly_post_mortem(entries: Sequence[Dict[str, Any]], week_start: Any,
     end = start + timedelta(days=7)
     in_week = [e for e in entries or []
                if (d := _entry_date(e)) is not None and start <= d < end]
-    graded = [(e, g) for e in in_week
-              if (g := _selected_grade(e, horizon)) is not None]
+    # n_decisions below stays the record count; graded aggregates collapse
+    # duplicate predictions (shared verdict, two portfolios) to one sample.
+    graded = _dedupe_pairs([(e, g) for e in in_week
+                            if (g := _selected_grade(e, horizon)) is not None])
 
     mistakes: Dict[str, int] = {}
     for entry, grade in graded:
@@ -902,9 +983,18 @@ def retrieve_memories(entries: Sequence[Dict[str, Any]], *,
         scored.append(((same_symbol, same_action or same_mistake, score, day),
                        entry, grade, cls))
     scored.sort(key=lambda row: row[0], reverse=True)
+    # One memory per unique prediction: the same shared verdict journaled
+    # by two portfolios must not fill two prompt slots with one lesson.
+    unique_scored = []
+    seen_keys = set()
+    for row in scored:
+        key = _prediction_key(row[1])
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_scored.append(row)
 
     lines: List[str] = []
-    for _key, entry, grade, cls in scored[:k]:
+    for _key, entry, grade, cls in unique_scored[:k]:
         day = _entry_date(entry)
         conf = _confidence(entry)
         conf_txt = f", conf {conf:.2f}" if conf is not None else ""
@@ -928,8 +1018,11 @@ def retrieve_memories(entries: Sequence[Dict[str, Any]], *,
 # ---------------------------------------------------------------------------
 def _graded_pairs(entries: Sequence[Dict[str, Any]]
                   ) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
-    return [(e, g) for e in entries or []
-            if (g := _selected_grade(e)) is not None]
+    """Graded (entry, grade) pairs, one per unique prediction — the
+    min-samples gate and shadow evaluation must not reach their sample
+    counts on the same shared verdict recorded by two portfolios."""
+    return _dedupe_pairs([(e, g) for e in entries or []
+                          if (g := _selected_grade(e)) is not None])
 
 
 def _proposal_id(name: str, current: Any, proposed: Any) -> str:

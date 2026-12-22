@@ -32,6 +32,7 @@ def pf(**over):
 
 QUOTES = {"AAA": {"price": 50.0, "prev_close": 50.5},
           "BBB": {"price": 100.0, "prev_close": 99.0},
+          "CCC": {"price": 25.0, "prev_close": 25.0},
           "SPY": {"price": 600.0, "prev_close": 598.0}}
 
 
@@ -69,7 +70,67 @@ assert entries[0]["action"] == "veto"
 assert "avoid" in entries[0]["predicted_outcome"]
 print("ok veto journal semantics")
 
-# 4) due logic: manual-only never due; past date due; future not due
+# 4) same symbol in two portfolios: one labelled record per portfolio,
+#    counted once in calibration (Dec 22, 2026 AMAT appeared twice)
+import learning
+import phase1_wiring
+
+other_pf = pf(id="p2", name="Other", holdings={
+    "AAA": {"shares": 100, "entry_price": 50.0, "cost": 5000.0,
+            "entry_date": "2026-10-30"},
+    "CCC": {"shares": 80, "entry_price": 25.0, "cost": 2000.0,
+            "entry_date": "2026-10-30"}})
+results = run_proactive_check([pf(), other_pf], ProactiveConfig(), deps(), NOW)
+assert [r.action for r in results] == ["hold", "hold"], results
+assert [[e["symbol"] for e in r.journal] for r in results] == \
+    [["AAA", "BBB"], ["AAA", "CCC"]], results
+
+
+class FakeJournalStore:
+    def __init__(self):
+        self.journal = {}
+
+    def record_journal_entries(self, entries):
+        for e in entries:
+            self.journal[e["id"]] = e
+        return len(entries)
+
+    def list_journal_entries(self, limit=1000):
+        return sorted(self.journal.values(), key=lambda r: r.get("at", ""))
+
+    def latest_post_mortem(self):
+        return {}
+
+
+store = FakeJournalStore()
+for r in results:
+    phase1_wiring.record_decisions(store, r.journal, r.portfolio_id, {},
+                                   portfolio_name=r.name)
+entries = store.list_journal_entries()
+assert len(entries) == 4, entries
+aaa = [e for e in entries if e["symbol"] == "AAA"]
+assert len(aaa) == 2 and len({e["id"] for e in aaa}) == 2, aaa
+assert {e["portfolio_name"] for e in aaa} == {"Tech", "Other"}, aaa
+assert {e["portfolio_id"] for e in aaa} == {"p1", "p2"}, aaa
+summary = phase1_wiring.learning_summary(store)
+assert {e["portfolio_label"] for e in summary["recent"]
+        if e["symbol"] == "AAA"} == {"Tech", "Other"}, summary["recent"]
+# Entries recorded before portfolio_name existed resolve via the name map.
+for e in entries:
+    e["portfolio_name"] = None
+summary = phase1_wiring.learning_summary(
+    store, {"p1": "Tech", "p2": "Other"})
+assert {e["portfolio_label"] for e in summary["recent"]
+        if e["symbol"] == "AAA"} == {"Tech", "Other"}, summary["recent"]
+for e in entries:  # grade them all identically, as live grading would
+    e["grades"] = {"20": {"horizon_days": 20, "outcome": "correct",
+                          "signed_excess": 0.01, "brier": None}}
+cal = learning.calibration(entries)
+assert cal["n_entries"] == 4 and cal["n_graded"] == 3, cal
+assert cal["n_duplicates_collapsed"] == 1, cal
+print("ok cross-portfolio symbol: two labelled records, one calibration sample")
+
+# 5) due logic: manual-only never due; past date due; future not due
 class FakeCol:
     def stream(self):
         docs = [pf(id="manual"),
