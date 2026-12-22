@@ -33,8 +33,13 @@ SWEEP_VEHICLES = ("SGOV", "BIL")
 # Journal recording
 # ---------------------------------------------------------------------------
 def record_decisions(store: Any, entries: Sequence[Dict[str, Any]], portfolio_id: str,
-                     prices: Optional[Dict[str, float]] = None) -> int:
-    """Enrich + persist journal entries (idempotent by stable id)."""
+                     prices: Optional[Dict[str, float]] = None,
+                     portfolio_name: Optional[str] = None) -> int:
+    """Enrich + persist journal entries (idempotent by stable id).
+
+    ``portfolio_name`` is stamped alongside ``portfolio_id`` so a symbol
+    held in two portfolios (AMAT, Dec 22 2026) shows as two labelled
+    decisions on /learning, not an apparent duplicate."""
     prices = prices or {}
     enriched = []
     for e in entries or []:
@@ -42,7 +47,7 @@ def record_decisions(store: Any, entries: Sequence[Dict[str, Any]], portfolio_id
         enriched.append(learning.enrich_entry(
             e, entry_price=prices.get(sym) if sym else None,
             benchmark_prices={"SPY": prices.get("SPY")} if prices.get("SPY") else None,
-            portfolio_id=portfolio_id))
+            portfolio_id=portfolio_id, portfolio_name=portfolio_name))
     return store.record_journal_entries(enriched)
 
 
@@ -268,7 +273,8 @@ def run_dip_scan(store: Any, portfolio: Dict[str, Any], *, quotes_fn: Callable,
                 d["execution_error"] = str(e)
     prices = {s: (quotes.get(s) or {}).get("price") for s in symbols}
     record_decisions(store, [d["journal"] for d in decisions if d.get("journal")],
-                     portfolio.get("id", ""), prices)
+                     portfolio.get("id", ""), prices,
+                     portfolio_name=portfolio.get("name"))
     return {"scanned": len(candidates), "spy_day_change": spy_change,
             "decisions": [{"symbol": d["symbol"], "action": d["action"],
                            "reason": d.get("reason", ""),
@@ -297,9 +303,21 @@ def sweep_status(portfolio: Dict[str, Any], portfolio_value: float,
                                    portfolio_value, vehicle_price, shares)
 
 
-def learning_summary(store: Any) -> Dict[str, Any]:
+def learning_summary(store: Any,
+                     portfolio_names: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Dashboard summary. ``portfolio_names`` ({portfolio_id: name}) labels
+    entries recorded before portfolio_name was stamped on the entry itself
+    (e.g. the Dec 22, 2026 AMAT pair), so they are distinguishable too."""
     entries = store.list_journal_entries()
+    names = portfolio_names or {}
+    recent = []
+    for e in entries[-20:]:
+        row = dict(e)
+        row["portfolio_label"] = (row.get("portfolio_name")
+                                  or names.get(row.get("portfolio_id"))
+                                  or row.get("portfolio_id") or "")
+        recent.append(row)
     return {"entries": len(entries),
             "calibration": learning.calibration(entries),
             "post_mortem": store.latest_post_mortem(),
-            "recent": entries[-20:]}
+            "recent": recent}

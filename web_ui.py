@@ -3427,7 +3427,7 @@ def recalibrate_portfolio(portfolio_id: str, trigger: str = "manual", reason: st
         phase1_wiring.record_decisions(
             _ps, phase1_wiring.journal_for_plan(plan, weights, notes, review,
                                                 current_value, trigger),
-            portfolio_id, new_prices)
+            portfolio_id, new_prices, portfolio_name=p.get("name"))
     except Exception as e:
         print(f"[phase1] recalibration journal failed: {e}")
     return {"orders": orders_placed, "errors": errors, "portfolio_value_before": current_value}
@@ -3703,7 +3703,8 @@ def _run_cash_sweep(p: Dict[str, Any]) -> Dict[str, Any]:
                 source="rules", model="", tier="rules")
             phase1_wiring.record_decisions(
                 portfolio_store, [entry], p["id"],
-                {"SGOV": live.get("SGOV"), "SPY": live.get("SPY")})
+                {"SGOV": live.get("SGOV"), "SPY": live.get("SPY")},
+                portfolio_name=p.get("name"))
         except Exception as e:
             print(f"[phase1] sweep journal failed for {p.get('id')}: {e}")
     return {"id": p["id"], **plan}
@@ -3745,7 +3746,8 @@ def _run_event_recalibration(p: Dict[str, Any], signals, dry_run: bool = False) 
     if decision.journal and not dry_run:
         try:
             phase1_wiring.record_decisions(portfolio_store, decision.journal,
-                                           fresh["id"], {})
+                                           fresh["id"], {},
+                                           portfolio_name=fresh.get("name"))
         except Exception as e:
             print(f"[event_recal] journal failed for {fresh.get('id')}: {e}")
     return {"id": fresh["id"], "outcome": decision.outcome,
@@ -4162,7 +4164,13 @@ def learning_route():
     import portfolio_store
     try:
         import phase1_wiring
-        summary = phase1_wiring.learning_summary(portfolio_store)
+        # Label entries by portfolio: a symbol held in two portfolios
+        # journals one decision per portfolio, which must not read as a
+        # duplicate. Names also resolve entries recorded before the name
+        # was stamped on the entry itself.
+        names = {p.get("id"): p.get("name")
+                 for p in portfolio_store.list_portfolios() if p.get("id")}
+        summary = phase1_wiring.learning_summary(portfolio_store, names)
     except Exception as e:
         summary = {"entries": 0, "calibration": {}, "post_mortem": {},
                    "recent": [], "error": str(e)}
@@ -4183,9 +4191,9 @@ approval — nothing self-applies.</p>
 <b>{{ s.calibration.n if s.calibration else 0 }}</b></p>
 {% if s.post_mortem %}<h2>Weekly post-mortem ({{ s.post_mortem.week }})</h2>
 <p>{{ s.post_mortem.narrative }}</p>{% endif %}
-<h2>Recent decisions</h2><table><tr><th>When</th><th>Action</th><th>Symbol</th>
+<h2>Recent decisions</h2><table><tr><th>When</th><th>Portfolio</th><th>Action</th><th>Symbol</th>
 <th>Conf.</th><th>Model</th><th>Thesis</th></tr>
-{% for e in s.recent|reverse %}<tr><td>{{ e.at[:16] }}</td><td>{{ e.action }}</td>
+{% for e in s.recent|reverse %}<tr><td>{{ e.at[:16] }}</td><td>{{ e.portfolio_label or e.portfolio_name or e.portfolio_id or '' }}</td><td>{{ e.action }}</td>
 <td>{{ e.symbol or '' }}</td><td>{{ e.confidence if e.confidence is not none else '' }}</td>
 <td>{{ e.model }}</td><td>{{ e.thesis[:120] }}</td></tr>{% endfor %}</table>
 </body></html>"""
@@ -4237,7 +4245,8 @@ def proactive_check_route():
             for r in results:
                 if getattr(r, "journal", None):
                     phase1_wiring.record_decisions(portfolio_store, r.journal,
-                                                   r.portfolio_id, {})
+                                                   r.portfolio_id, {},
+                                                   portfolio_name=r.name)
             dip = _run_dip_scans(portfolios)
         except Exception as e:
             print(f"[phase1] proactive journal/dip failed: {e}")
