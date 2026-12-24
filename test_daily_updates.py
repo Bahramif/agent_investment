@@ -9,7 +9,7 @@ duplicate row per run/portfolio.
 Run:  python test_daily_updates.py
 """
 
-from daily_updates import build_daily_updates
+from daily_updates import build_daily_updates, build_recalibration_history
 
 
 def portfolio(**over):
@@ -165,10 +165,55 @@ def test_no_rows_before_creation_or_after_close():
     print("✓ run-log backfill respects portfolio lifetime; empty stays empty")
 
 
+def test_recalibration_history_contains_daily_updates():
+    """Frank, Dec 24: the Recalibration history contains the daily
+    updates — ONE unified table. Dec 21-23 hold/sweep rows sit in the
+    history with the sweep event detail attached; a recalibration
+    event merges into its run row (not a second row); an event older
+    than the daily window still appears."""
+    from holdings_timeline import build_timeline
+    p = portfolio(
+        proactive_checks=[check("2026-12-21"), check("2026-12-22"),
+                          check("2026-12-23")],
+        holdings={"AMAT": {"shares": 3}, "CSX": {"shares": 10},
+                  "SGOV": {"shares": 23}},
+        rebalance_history=[
+            {"date": "2026-11-02", "at": "2026-11-02T20:45:00+00:00",
+             "trigger": "scheduled", "reason": "regular schedule",
+             "portfolio_value_before": 9800.0,
+             "orders": [{"symbol": "CSX", "side": "BUY", "qty": 2,
+                         "result": "FILLED"}]},
+            {"date": "2026-12-21", "at": "2026-12-21T20:45:10+00:00",
+             "trigger": "cash-sweep",
+             "reason": "Phase 1 cash-sweep: BUY 23 SGOV",
+             "orders": [{"symbol": "SGOV", "side": "BUY", "qty": 23,
+                         "result": "FILLED"}]}])
+    events = build_timeline(p)["events"]
+    rows = build_recalibration_history(p, [], RUN_LOG, events, limit=6)
+    by = {(r["date"], r["run"]): r for r in rows}
+    for d in ("2026-12-21", "2026-12-22", "2026-12-23"):
+        assert by[(d, "12:30 news/dip check")]["decision"] == "Hold"
+        assert by[(d, "15:45 recalibration check")]["summary"]
+    sweep = by[("2026-12-21", "15:45 recalibration check")]
+    assert sweep["decision"] == "Hold + cash sweep"
+    assert sweep["event"] is not None
+    assert sweep["event"]["entered"] == ["SGOV"], sweep["event"]
+    # exactly one row carries the sweep event — no duplicate table row
+    assert sum(1 for r in rows if r.get("event") is sweep["event"]) == 1
+    # older recalibration beyond the daily limit is kept as its own row
+    old = by[("2026-11-02", "15:45 recalibration check")]
+    assert old["decision"] == "Recalibrated" and old["event"] is not None
+    assert old["event"]["value_before"] == 9800.0
+    assert len(rows) == 7, rows          # 6 daily rows + 1 old event
+    assert rows[0]["date"] == "2026-12-23" and rows[-1]["date"] == "2026-11-02"
+    print("✓ Recalibration history = daily updates + events, one table, no dupes")
+
+
 if __name__ == "__main__":
     test_hold_days_backfill_dec21_23()
     test_recorded_close_row_wins_over_run_log()
     test_recalibration_merges_into_its_run()
     test_approval_and_journal_only_days()
     test_no_rows_before_creation_or_after_close()
+    test_recalibration_history_contains_daily_updates()
     print("ALL DAILY-UPDATE TESTS PASS")
