@@ -189,9 +189,11 @@ if __name__ == "__main__":
     c.post("/portfolios/proactive_check", headers=TOKEN)
     admin_post(c, "/portfolios/p1/approve_proactive")
     html = c.get("/portfolios/p1").get_data(as_text=True)
-    assert "Daily decisions &amp; updates" in html and "Recalibrated" in html and "Approved by Frank" in html and "SEC accounting probe" in html
+    assert "Daily decisions &amp; updates" not in html, "no separate daily table any more"
     history = html.split("<h2>Recalibration history</h2>")[1].split("</table>")[0]
-    assert "📰 Mid-day" in history and " ET</div>" in history, "type label + New York time on the row"
+    assert "Recalibrated" in history and "Approved by Frank" in history and "SEC accounting probe" in history, \
+        "daily decision updates live inside Recalibration history"
+    assert "12:30 news/dip check" in history and "📰 Mid-day" in history and " ET</div>" in history, "run + type label + New York time on the row"
     from universe import EQUITIES
     n_tech = sum(1 for _, path, _ in EQUITIES if path.endswith(".tech_ai"))
     assert "sector stocks" in html and f"+ {n_tech} sector" in html, "coverage line: holdings + sector pool"
@@ -199,7 +201,7 @@ if __name__ == "__main__":
         "the news watch's batched request covers the holdings AND the whole tech_ai pool"
     assert all(len(x) < n_tech for x in st["batched_news"][1:]), \
         "any later request is the pre-trade reviewer's, for just the stocks being traded"
-    ok("daily decisions table rendered; history row labelled '📰 Mid-day news watch' with its ET time")
+    ok("daily updates inside Recalibration history; row labelled 12:30 news/dip + 📰 Mid-day with its ET time")
 
     print("SCENARIO H: the scheduled due-check and the manual button are tagged too")
     fake = install(doc(next_rebalance_date=TODAY.isoformat()))

@@ -7,8 +7,10 @@ track holdings from launch through every recalibration:
   * "Started with": each launch position, its launch price, and what became
     of it (still held / sold on <date>);
   * a one-line journey summary above the history;
-  * the history table: Date | Type | What changed | Why | 🧪 Reviewer |
-    Value before — one short line per cell, long text in expandable details;
+  * the ONE Recalibration history table: Date | Run | Decision / what
+    changed | Update summary / why | 🧪 Reviewer | Value before — daily
+    decision updates (holds included) unified with recalibration
+    events, long text in expandable details;
   * launches record initial_holdings; recalibrations record holdings_after.
 
 Run:  python test_portfolio_history.py
@@ -77,10 +79,10 @@ if __name__ == "__main__":
     assert "2 recalibrations since launch (1 👆 manual, 1 📰 mid-day)" in hist
     assert "Started with AMAT, KEYS, KLAC → now GOOGL, KLAC, NVDA (kept KLAC)" in hist
     heads = re.findall(r"<th>(.*?)</th>", hist)
-    assert heads == ["Date", "Type", "What changed", "Why", "🧪 Reviewer", "Value before"], heads
+    assert heads == ["Date", "Run", "Decision / what changed", "Update summary / why", "🧪 Reviewer", "Value before"], heads
     rows = hist.split("<tr>")[2:]
     newest, oldest = rows[0], rows[1]
-    assert "📰 Mid-day" in newest and "12:31 ET" in newest
+    assert "12:30 news/dip check" in newest and "📰 Mid-day" in newest and "12:31 ET" in newest
     assert ">−AMAT 3</span>" in newest and ">+GOOGL 6</span>" in newest, "share counts right on the chips"
     assert "holds 3" in newest
     assert "orders ▸" not in newest, "no dropdown needed any more"
@@ -90,9 +92,9 @@ if __name__ == "__main__":
     assert "0 objections · ⚠️ 1 concern" in newest and "⚠️ AMAT: May be selling near a bottom." in newest
     assert "GOOGL: Quality" not in newest, "agreements aren't listed"
     assert "$9,001" in newest
-    assert "👆 Manual" in oldest and ">−KEYS 4</span>" in oldest and ">+NVDA 10</span>" in oldest
+    assert "Manual recalibration" in oldest and "👆 Manual" in oldest and ">−KEYS 4</span>" in oldest and ">+NVDA 10</span>" in oldest
     assert "Recalibrate Now clicked" in oldest
-    ok("6 short columns; chips for what changed; one-line why/reviewer with the rest behind 'more ▸' / 'details ▸'")
+    ok("one unified history table; chips for what changed; one-line why/reviewer with the rest behind 'more ▸' / 'details ▸'")
 
     print("SCENARIO B2: a resized position shows its signed share change with a real minus sign")
     resized_doc = base.doc(pending_order_ids={}, rebalance_history=[
@@ -103,7 +105,7 @@ if __name__ == "__main__":
     base.world()
     html = c.get("/portfolios/p1").get_data(as_text=True)
     hist = html.split("<h2>Recalibration history</h2>")[1].split("</table>")[0]
-    assert ">⇅AAA −40</span>" in hist and ">⇅BBB +5</span>" in hist and "1 order still filling" in hist, hist[-1500:]
+    assert ">⇅AAA −40</span>" in hist and ">⇅BBB +5</span>" in hist and "1 order still filling" in hist and "15:45 recalibration check" in hist, hist[-1500:]
     ok("⇅AAA −40, ⇅BBB +5, '1 order still filling'")
 
     print("SCENARIO C: no launch record -> no 'Started with', but a real 'what changed' rebuilt from today's holdings")

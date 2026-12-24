@@ -36,6 +36,15 @@ sweep merges into the close row; journal entries never create a
 second row for a run that already has one. The same symbol held in
 two portfolios is two portfolios' rows, never a duplicate (the
 PR #32 labelling direction).
+
+Frank, later Dec 24, 2026: "The Recalibration history should contain
+those update" — so these rows ARE the portfolio page's Recalibration
+history (one unified table, not a separate daily table beside it).
+build_recalibration_history() attaches each recalibration event's
+detail (what changed / why / reviewer / value before, from
+holdings_timeline) to the run row it merged into, and keeps any
+event too old for the daily-row limit as its own history row, so
+unifying the tables loses no recalibration record.
 """
 
 from __future__ import annotations
@@ -103,7 +112,8 @@ def _row(date: str, at: str, run: str, decision: str, summary: str,
             "summary": _first_sentence(summary, 320),
             "symbols": _symbols(journal),
             "journal_status": _journal_status(journal), "citations": {},
-            "confidences": {}, "model": "", "_journal": list(journal)}
+            "confidences": {}, "model": "", "event": None,
+            "_journal": list(journal)}
 
 
 def _orders_summary(orders: Sequence[Dict[str, Any]]) -> str:
@@ -309,3 +319,79 @@ def build_daily_updates(portfolio: Dict[str, Any],
     for r in out:
         r.pop("_journal", None)
     return out[:limit] if limit else out
+
+
+def _event_run_label(ev: Dict[str, Any]) -> str:
+    """Run label a timeline event's row carries in the unified history.
+    Must mirror the rebalance_history merge in build_daily_updates."""
+    trigger = str(ev.get("trigger") or "")
+    if trigger == "cash-sweep" or trigger == "scheduled":
+        return "15:45 recalibration check"
+    if trigger == "proactive":
+        return "12:30 news/dip check"
+    if trigger.startswith("event"):
+        return "Event recalibration"
+    return {"manual": "Manual recalibration",
+            "dip-buy": "Dip scanner"}.get(trigger, "Recalibration")
+
+
+def build_recalibration_history(portfolio: Dict[str, Any],
+                                journal_entries: Sequence[Dict[str, Any]] = (),
+                                run_log: Sequence[Dict[str, Any]] = (),
+                                timeline_events: Sequence[Dict[str, Any]] = (),
+                                limit: int = 60) -> List[Dict[str, Any]]:
+    """The ONE Recalibration history table: daily decision updates
+    (12:30 + 15:45, holds included) unified with recalibration
+    events. Each timeline event attaches to the run row it merged
+    into (matched by timestamp, else date+run, each event consumed
+    once); an event with no row in the daily window (older than
+    `limit`) becomes its own row so no recalibration is dropped.
+    Newest first. Pure: inputs not mutated (rows are fresh dicts;
+    event dicts are referenced, not modified)."""
+    rows = build_daily_updates(portfolio, journal_entries, run_log,
+                               limit=limit)
+    unmatched = []
+    for ev in timeline_events or []:
+        date = _date_of(ev.get("date") or ev.get("at"))
+        if not date:
+            continue
+        run = _event_run_label(ev)
+        candidates = [r for r in rows
+                      if r["date"] == date and r["run"] == run
+                      and r.get("event") is None]
+        target = next((r for r in candidates
+                       if ev.get("at") and r["at"] == ev["at"]), None)
+        if target is None and candidates:
+            # Same date+run, timestamps may differ by seconds between
+            # the check record and the rebalance record: take the
+            # candidate closest in time (string compare is fine for
+            # ISO timestamps on the same date).
+            at = str(ev.get("at") or date)
+            target = min(candidates,
+                         key=lambda r: abs(len(r["at"]) - len(at))
+                         + sum(1 for a, b in zip(r["at"], at) if a != b))
+        if target is not None:
+            target["event"] = ev
+            why = str(ev.get("why_short") or "")
+            if why and why not in target["summary"]:
+                target["summary"] = _first_sentence(
+                    (why + " " + target["summary"]).strip(), 420)
+        else:
+            unmatched.append(ev)
+    for ev in unmatched:
+        date = _date_of(ev.get("date") or ev.get("at"))
+        trigger = str(ev.get("trigger") or "")
+        decision = ("Hold + cash sweep" if trigger == "cash-sweep"
+                    else "Dip buy" if trigger == "dip-buy"
+                    else "Recalibrated")
+        orders = _orders_summary(ev.get("orders") or [])
+        summary = str(ev.get("why_short") or "")
+        if orders:
+            summary = (summary + f" Orders: {orders}.").strip()
+        row = _row(date, str(ev.get("at") or date), _event_run_label(ev),
+                   decision, summary)
+        row.pop("_journal", None)
+        row["event"] = ev
+        rows.append(row)
+    rows.sort(key=lambda r: (r["at"], r["run"]), reverse=True)
+    return rows

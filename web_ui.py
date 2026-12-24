@@ -1422,9 +1422,10 @@ ABOUT_PAGE = """
         day instead of being dropped, and a plan containing a single order over 10% of portfolio
         value waits for the owner's approval. Every fired, queued or blocked trigger is journaled
         and graded like any other decision.</li>
-      <li><b>Daily decisions table:</b> every scheduled run posts one row per portfolio on its
-        page — the 12:30 news/dip check and the 15:45 recalibration check — including hold days,
-        with the decision and a brief summary of what was checked and why. A hold is a decision,
+      <li><b>Recalibration history:</b> every scheduled run posts one row per portfolio in its
+        Recalibration history — the 12:30 news/dip check and the 15:45 recalibration check —
+        including hold days, with the decision and a brief summary of what was checked and why,
+        alongside recalibrations, sweeps and approvals in the same table. A hold is a decision,
         not an absence of one.</li>
       <li>Every order is reviewed before it is placed: hard checks and the AI reviewer can block a
         buy, on every trigger, and never block a sell</li>
@@ -4483,55 +4484,17 @@ PORTFOLIO_DETAIL_PAGE = """
   </table></div>
   {% endif %}
 
-  {% if p.rebalance_history %}
+  {% if daily_updates or p.rebalance_history %}
   <h2>Recalibration history</h2>
   {% set sm = timeline.summary %}
-  <p class="meta-row">{{ sm.n }} recalibration{{ 's' if sm.n != 1 }} since launch
+  <p class="meta-row">{% if sm.n %}{{ sm.n }} recalibration{{ 's' if sm.n != 1 }} since launch
     {%- if sm.by_type %} ({% for k, v in sm.by_type|dictsort %}{{ v }} {{ {'scheduled': '📅 scheduled', 'proactive': '📰 mid-day', 'manual': '👆 manual'}.get(k, 'unlabelled') }}{{ ', ' if not loop.last }}{% endfor %}){% endif %}.
-    {% if sm.started %}Started with {{ sm.started|join(', ') }} → now {{ sm.now|join(', ') }}{% if sm.kept %} (kept {{ sm.kept|join(', ') }}){% endif %}.{% endif %}</p>
-  <div class="table-wrap">
-  <table class="hist">
-    <tr><th>Date</th><th>Type</th><th>What changed</th><th>Why</th><th>🧪 Reviewer</th><th>Value before</th></tr>
-    {% for e in timeline.events %}
-    <tr>
-      <td style="white-space:nowrap;">{{ e.date }}{% if e.at %}<div class="small">{{ e.at|et_time }} ET</div>{% endif %}</td>
-      <td style="white-space:nowrap;">{{ e.type }}</td>
-      <td>
-        {% if e.no_change %}<span class="small">no changes needed</span>
-        {% else %}
-          {% for s in e.exited %}<span class="chip out" title="sold all {{ '%g'|format(e.exited_qty[s]) }} shares">−{{ s }} {{ '%g'|format(e.exited_qty[s]) }}</span>{% endfor %}
-          {% for s in e.entered %}<span class="chip in" title="bought {{ '%g'|format(e.entered_qty[s]) }} shares">+{{ s }} {{ '%g'|format(e.entered_qty[s]) }}</span>{% endfor %}
-          {% for s in e.resized %}<span class="chip rs" title="{{ 'bought' if e.resized_delta[s] > 0 else 'sold' }} {{ '%g'|format(e.resized_delta[s]|abs) }} shares">⇅{{ s }} {{ ('%+g'|format(e.resized_delta[s]))|replace('-', '−') }}</span>{% endfor %}
-          <div class="small">holds {{ e.n_holds }} · shares sold (−), bought (+), resized (⇅)</div>
-        {% endif %}
-        {% if e.not_filled %}<div style="color:#b45309;font-size:0.78rem;">{% for k, v in e.not_filled|dictsort %}{{ v }} order{{ 's' if v > 1 }} {{ k }}{{ ', ' if not loop.last }}{% endfor %}</div>{% endif %}
-        {% if e.errors %}<div style="color:#a3312f;font-size:0.78rem;">{{ e.errors }} order error{{ 's' if e.errors > 1 }}</div>{% endif %}
-      </td>
-      <td style="white-space:normal;max-width:260px;font-size:0.84rem;">{{ e.why_short or '—' }}
-        {% if e.why_full %}<details class="more"><summary>more ▸</summary><div>{{ e.why_full }}</div></details>{% endif %}</td>
-      <td style="white-space:normal;max-width:260px;font-size:0.84rem;">
-        {% if e.grade or e.blocked %}
-          {% if e.grade %}<span class="grade {{ e.grade }}">{{ e.grade }}</span>{% endif %} {{ e.review_short }}
-          {% if e.blocked %}<div style="color:#a3312f;font-size:0.78rem;">⛔ blocked {{ e.blocked|map(attribute=0)|join(', ') }}</div>{% endif %}
-          {% if e.objections or e.concerns %}<div class="small">✋ {{ e.objections|length }} objection{{ 's' if e.objections|length != 1 }} · ⚠️ {{ e.concerns|length }} concern{{ 's' if e.concerns|length != 1 }}</div>{% endif %}
-          {% if e.review_full or e.blocked or e.objections or e.concerns %}<details class="more"><summary>details ▸</summary><div>
-            {% if e.review_full %}{{ e.review_full }}<br>{% endif %}
-            {% for sym, why in e.blocked %}⛔ {{ sym }}: {{ why }}<br>{% endfor %}
-            {% for sym, why in e.objections %}✋ {{ sym }}: {{ why }}<br>{% endfor %}
-            {% for sym, why in e.concerns %}⚠️ {{ sym }}: {{ why }}<br>{% endfor %}
-          </div></details>{% endif %}
-        {% else %}<span class="small">—</span>{% endif %}
-      </td>
-      <td style="white-space:nowrap;">{% if e.value_before %}${{ '{:,.0f}'.format(e.value_before) }}{% else %}—{% endif %}</td>
-    </tr>
-    {% endfor %}
-  </table>
-  </div>
-  {% endif %}
-
+    {% if sm.started %}Started with {{ sm.started|join(', ') }} → now {{ sm.now|join(', ') }}{% if sm.kept %} (kept {{ sm.kept|join(', ') }}){% endif %}. {% endif %}{% endif %}Every scheduled run posts a row here — including hold days.
+    12:30 ET news/dip check and 15:45 ET recalibration check, newest first.
+    Paper trading only; a hold means positions were deliberately kept, not that
+    nothing ran.</p>
   {% if p.pending_event_recalibration %}
-  <h2>Event recalibration</h2>
-  <p class="meta-row">{{ p.pending_event_recalibration.reason }}
+  <p class="meta-row"><b>Event recalibration queued:</b> {{ p.pending_event_recalibration.reason }}
     (queued {{ p.pending_event_recalibration.queued_at }}, expires
     {{ p.pending_event_recalibration.expires_at }})</p>
   {% if p.pending_event_recalibration.awaiting_approval %}
@@ -4544,13 +4507,6 @@ PORTFOLIO_DETAIL_PAGE = """
   </form>
   {% endif %}
   {% endif %}
-
-  {% if daily_updates %}
-  <h2>Daily decisions &amp; updates</h2>
-  <p class="meta-row">Every scheduled run posts a row here — including hold days.
-    12:30 ET news/dip check and 15:45 ET recalibration check, newest first.
-    Paper trading only; a hold means positions were deliberately kept, not that
-    nothing ran.</p>
   {% set latest_check = p.proactive_checks[-1] if p.proactive_checks else none %}
   {% if latest_check and latest_check.review and latest_check.review.pending_approval %}
   <form method="post" action="/portfolios/{{ p.id }}/approve_proactive" style="margin:6px 0;"
@@ -4561,18 +4517,43 @@ PORTFOLIO_DETAIL_PAGE = """
   </form>
   {% endif %}
   <div class="table-wrap">
-  <table>
-    <tr><th>Date</th><th>Run</th><th>Decision</th><th>Update summary</th></tr>
+  <table class="hist">
+    <tr><th>Date</th><th>Run</th><th>Decision / what changed</th><th>Update summary / why</th><th>🧪 Reviewer</th><th>Value before</th></tr>
     {% for u in daily_updates %}
+    {% set e = u.event %}
     <tr>
-      <td style="white-space:nowrap;">{{ u.date }}</td>
-      <td style="white-space:nowrap;">{{ u.run }}</td>
+      <td style="white-space:nowrap;">{{ u.date }}{% if e and e.at %}<div class="small">{{ e.at|et_time }} ET</div>{% endif %}</td>
+      <td style="white-space:nowrap;">{{ u.run }}{% if e and e.type %}<div class="small">{{ e.type }}</div>{% endif %}</td>
       <td><b>{{ u.decision }}</b>
         {% if u.model %}<div style="color:#888;font-size:0.78rem;">{{ u.model }}{% if u.confidences %}{% for sym, conf in u.confidences|dictsort %} · {{ sym }} {{ '%.0f'|format(conf * 100) }}%{% endfor %}{% endif %}</div>{% endif %}
-        {% if u.symbols %}<div style="color:#888;font-size:0.78rem;">{{ u.symbols|join(', ') }}</div>{% endif %}</td>
-      <td style="white-space:normal;">{{ u.summary }}
+        {% if u.symbols %}<div style="color:#888;font-size:0.78rem;">{{ u.symbols|join(', ') }}</div>{% endif %}
+        {% if e %}
+          {% if e.no_change %}<div class="small">no changes needed</div>
+          {% else %}
+          <div>{% for s in e.exited %}<span class="chip out" title="sold all {{ '%g'|format(e.exited_qty[s]) }} shares">−{{ s }} {{ '%g'|format(e.exited_qty[s]) }}</span>{% endfor %}{% for s in e.entered %}<span class="chip in" title="bought {{ '%g'|format(e.entered_qty[s]) }} shares">+{{ s }} {{ '%g'|format(e.entered_qty[s]) }}</span>{% endfor %}{% for s in e.resized %}<span class="chip rs" title="{{ 'bought' if e.resized_delta[s] > 0 else 'sold' }} {{ '%g'|format(e.resized_delta[s]|abs) }} shares">⇅{{ s }} {{ ('%+g'|format(e.resized_delta[s]))|replace('-', '−') }}</span>{% endfor %}</div>
+          <div class="small">holds {{ e.n_holds }} · shares sold (−), bought (+), resized (⇅)</div>
+          {% endif %}
+          {% if e.not_filled %}<div style="color:#b45309;font-size:0.78rem;">{% for k, v in e.not_filled|dictsort %}{{ v }} order{{ 's' if v > 1 }} {{ k }}{{ ', ' if not loop.last }}{% endfor %}</div>{% endif %}
+          {% if e.errors %}<div style="color:#a3312f;font-size:0.78rem;">{{ e.errors }} order error{{ 's' if e.errors > 1 }}</div>{% endif %}
+        {% endif %}</td>
+      <td style="white-space:normal;max-width:340px;font-size:0.84rem;">{{ u.summary }}
+        {% if e and e.why_full %}<details class="more"><summary>more ▸</summary><div>{{ e.why_full }}</div></details>{% endif %}
         {% if u.journal_status %}<div style="color:#888;font-size:0.8rem;">{{ u.journal_status }}</div>{% endif %}
         {% if u.citations %}<div style="font-size:0.78rem;">{% for sym, cite in u.citations|dictsort %}{% if cite.url %}<a href="{{ cite.url }}" target="_blank" rel="noopener">{{ sym }} source: {{ cite.source or 'article' }}</a>{% else %}{{ sym }}: {{ cite.headline }}{% endif %}{% if cite.published_at %} ({{ cite.published_at[:10] }}){% endif %}<br>{% endfor %}</div>{% endif %}</td>
+      <td style="white-space:normal;max-width:260px;font-size:0.84rem;">
+        {% if e and (e.grade or e.blocked) %}
+          {% if e.grade %}<span class="grade {{ e.grade }}">{{ e.grade }}</span>{% endif %} {{ e.review_short }}
+          {% if e.blocked %}<div style="color:#a3312f;font-size:0.78rem;">⛔ blocked {{ e.blocked|map(attribute=0)|join(', ') }}</div>{% endif %}
+          {% if e.objections or e.concerns %}<div class="small">✋ {{ e.objections|length }} objection{{ 's' if e.objections|length != 1 }} · ⚠️ {{ e.concerns|length }} concern{{ 's' if e.concerns|length != 1 }}</div>{% endif %}
+          {% if e.review_full or e.blocked or e.objections or e.concerns %}<details class="more"><summary>details ▸</summary><div>
+            {% if e.review_full %}{{ e.review_full }}<br>{% endif %}
+            {% for sym, why in e.blocked %}⛔ {{ sym }}: {{ why }}<br>{% endfor %}
+            {% for sym, why in e.objections %}✋ {{ sym }}: {{ why }}<br>{% endfor %}
+            {% for sym, why in e.concerns %}⚠️ {{ sym }}: {{ why }}<br>{% endfor %}
+          </div></details>{% endif %}
+        {% else %}<span class="small">—</span>{% endif %}
+      </td>
+      <td style="white-space:nowrap;">{% if e and e.value_before %}${{ '{:,.0f}'.format(e.value_before) }}{% else %}—{% endif %}</td>
     </tr>
     {% endfor %}
   </table>
@@ -4717,18 +4698,20 @@ def portfolio_detail(portfolio_id: str, notice: Optional[str] = None):
     selector = _portfolio_selector(_all_portfolios_enriched(), f"/portfolios/{portfolio_id}")
     from holdings_timeline import build_timeline
     timeline = build_timeline(p) if p else None
-    # Daily decisions table: merge mid-day checks, close decisions,
-    # recalibration/sweep history, journal entries and the run log so
-    # hold days post a row too (daily_updates.py). Failure-isolated —
+    # Recalibration history (ONE table): daily decision updates —
+    # mid-day checks, close decisions, holds included — unified with
+    # recalibration/sweep events, journal entries and the run log
+    # (daily_updates.build_recalibration_history). Failure-isolated —
     # the table must never take the portfolio page down.
     daily_updates = []
     try:
-        from daily_updates import build_daily_updates
-        daily_updates = build_daily_updates(
+        from daily_updates import build_recalibration_history
+        daily_updates = build_recalibration_history(
             p, portfolio_store.list_journal_entries(),
-            portfolio_store.get_run_log())
+            portfolio_store.get_run_log(),
+            timeline_events=(timeline or {}).get("events") or [])
     except Exception as e:
-        print(f"[web_ui] daily updates table failed: {e}")
+        print(f"[web_ui] recalibration history failed: {e}")
     return render_template_string(PORTFOLIO_DETAIL_PAGE, p=p, chart=chart, error=error, timeline=timeline,
                                   daily_updates=daily_updates,
                                   spy_return=spy_return, active_page="portfolios", selector=selector)
