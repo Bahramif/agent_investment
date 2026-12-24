@@ -1422,6 +1422,10 @@ ABOUT_PAGE = """
         day instead of being dropped, and a plan containing a single order over 10% of portfolio
         value waits for the owner's approval. Every fired, queued or blocked trigger is journaled
         and graded like any other decision.</li>
+      <li><b>Daily decisions table:</b> every scheduled run posts one row per portfolio on its
+        page — the 12:30 news/dip check and the 15:45 recalibration check — including hold days,
+        with the decision and a brief summary of what was checked and why. A hold is a decision,
+        not an absence of one.</li>
       <li>Every order is reviewed before it is placed: hard checks and the AI reviewer can block a
         buy, on every trigger, and never block a sell</li>
       <li>Closing a portfolio sells every real holding and removes it from the Portfolio tab's
@@ -3827,6 +3831,60 @@ def recalibrate_due_route():
             except Exception as e:
                 print(f"[phase1] cash sweep failed for {p.get('id')}: {e}")
     swept = [s for s in sweeps if s.get("executed")]
+    # Daily decision table (Frank, Dec 24, 2026): record THIS run's
+    # decision per portfolio — including a not-due hold — so every day
+    # posts a row even when nothing trades. Failure-isolated: a table
+    # write must never fail the run that already traded/graded.
+    try:
+        from datetime import datetime, timezone
+        now_iso = datetime.now(timezone.utc).isoformat()
+        due_by_id = {r["id"]: r for r in results}
+        event_by_id = {r["id"]: r for r in event_recal if r.get("id")}
+        sweep_by_id = {s["id"]: s for s in sweeps if s.get("id")}
+        for p in portfolio_store.list_portfolios():
+            if p.get("status") != "open":
+                continue
+            parts, decision = [], "Hold"
+            r = due_by_id.get(p["id"])
+            if r and not r.get("error"):
+                decision = "Recalibrated"
+                parts.append(f"Scheduled recalibration ran "
+                             f"({len(r.get('orders') or [])} orders).")
+            elif r:
+                decision = "Error"
+                parts.append(f"Scheduled recalibration failed: {r['error']}")
+            elif p.get("next_rebalance_date"):
+                parts.append(f"Not due (next scheduled "
+                             f"{p['next_rebalance_date']}); positions held.")
+            else:
+                parts.append("Not due (manual cadence; event triggers "
+                             "still apply); positions held.")
+            ev = event_by_id.get(p["id"])
+            if ev and ev.get("outcome") not in (None, "pass", "satisfied"):
+                parts.append(f"Event recalibration: {ev.get('outcome')} — "
+                             f"{ev.get('reason', '')}")
+                if ev.get("outcome") == "recalibrated":
+                    decision = "Recalibrated"
+                elif ev.get("outcome") == "awaiting_approval":
+                    decision = "Awaiting your approval"
+            sw = sweep_by_id.get(p["id"]) or {}
+            if sw.get("executed"):
+                ex = sw["executed"]
+                if decision == "Hold":
+                    decision = "Hold + cash sweep"
+                parts.append(f"Cash sweep executed: {ex.get('side')} "
+                             f"{ex.get('qty')} {ex.get('symbol')}. "
+                             f"{sw.get('rationale') or sw.get('reason', '')}")
+            elif sw.get("reason"):
+                parts.append(f"Cash sweep: {sw['reason']}")
+            if learning.get("entries") is not None:
+                parts.append(f"Journal: {learning.get('entries')} entries, "
+                             f"{learning.get('graded', 0)} graded this run.")
+            portfolio_store.record_daily_update(p["id"], {
+                "at": now_iso, "decision": decision,
+                "summary": " ".join(parts)})
+    except Exception as e:
+        print(f"[web_ui] daily update recording failed: {e}")
     _log_run("meridian-daily-recalibrate",
              "finished" if (due or swept or learning.get("graded")) else "skipped",
              f"checked {len(due)} due portfolio(s); "
@@ -4487,27 +4545,34 @@ PORTFOLIO_DETAIL_PAGE = """
   {% endif %}
   {% endif %}
 
-  {% if p.proactive_checks %}
-  <h2>Mid-day news watch</h2>
-  <p class="meta-row">Once each trading day the news watch reads this portfolio's headlines and price moves
-    and decides whether to recalibrate ahead of schedule. Latest checks:</p>
+  {% if daily_updates %}
+  <h2>Daily decisions &amp; updates</h2>
+  <p class="meta-row">Every scheduled run posts a row here — including hold days.
+    12:30 ET news/dip check and 15:45 ET recalibration check, newest first.
+    Paper trading only; a hold means positions were deliberately kept, not that
+    nothing ran.</p>
+  {% set latest_check = p.proactive_checks[-1] if p.proactive_checks else none %}
+  {% if latest_check and latest_check.review and latest_check.review.pending_approval %}
+  <form method="post" action="/portfolios/{{ p.id }}/approve_proactive" style="margin:6px 0;"
+        onsubmit="return confirm('Approve selling {{ latest_check.review.pending_approval.exits|join(', ') }} now (paper orders)?');">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button type="submit" style="background:#0d1117;color:#fff;border:none;font-size:0.8rem;padding:6px 12px;border-radius:8px;cursor:pointer;font-weight:600;">
+      Approve sale of {{ latest_check.review.pending_approval.exits|join(', ') }}</button>
+  </form>
+  {% endif %}
   <div class="table-wrap">
   <table>
-    <tr><th>When</th><th>Decision</th><th>Why</th></tr>
-    {% for c in (p.proactive_checks|reverse|list)[:7] %}
+    <tr><th>Date</th><th>Run</th><th>Decision</th><th>Update summary</th></tr>
+    {% for u in daily_updates %}
     <tr>
-      <td>{{ c.at[:10] }}</td>
-      <td><b>{{ c.action }}</b>{% if c.source and c.source != 'rules' %}<div style="color:#888;font-size:0.78rem;">{{ (c.review.model if c.review and c.review.model else c.source) if c.source != 'fallback' else 'backup rule' }}{% if c.review and c.review.confidences %}{% for sym, conf in c.review.confidences|dictsort %} · {{ sym }} {{ '%.0f'|format(conf * 100) }}%{% endfor %}{% endif %}</div>{% endif %}
-        {% if c.review and c.review.citations %}<div style="font-size:0.78rem;">{% for sym, cite in c.review.citations|dictsort %}{% if cite.url %}<a href="{{ cite.url }}" target="_blank" rel="noopener">{{ sym }} source: {{ cite.source or 'article' }}</a>{% else %}{{ sym }}: {{ cite.headline }}{% endif %}{% if cite.published_at %} ({{ cite.published_at[:10] }}){% endif %}<br>{% endfor %}</div>{% endif %}
-        {% if c.review and c.review.pending_approval and loop.first %}
-        <form method="post" action="/portfolios/{{ p.id }}/approve_proactive" style="margin-top:6px;"
-              onsubmit="return confirm('Approve selling {{ c.review.pending_approval.exits|join(', ') }} now (paper orders)?');">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <button type="submit" style="background:#0d1117;color:#fff;border:none;font-size:0.8rem;padding:6px 12px;border-radius:8px;cursor:pointer;font-weight:600;">
-            Approve sale of {{ c.review.pending_approval.exits|join(', ') }}</button>
-        </form>{% endif %}</td>
-      <td style="white-space:normal;">{{ c.reason }}{% if c.triggers %}<div style="color:#888;font-size:0.8rem;">{{ c.triggers|join('; ') }}</div>{% endif %}
-        {% if c.coverage %}<div style="color:#888;font-size:0.78rem;">watched {{ c.coverage.holdings }} holdings + {{ c.coverage.sector_stocks }} other {{ p.sectors|join('/') }} stocks · {{ c.coverage.with_news }} with news{% if c.coverage.big_movers %} · {{ c.coverage.big_movers }} big movers{% endif %}</div>{% endif %}</td>
+      <td style="white-space:nowrap;">{{ u.date }}</td>
+      <td style="white-space:nowrap;">{{ u.run }}</td>
+      <td><b>{{ u.decision }}</b>
+        {% if u.model %}<div style="color:#888;font-size:0.78rem;">{{ u.model }}{% if u.confidences %}{% for sym, conf in u.confidences|dictsort %} · {{ sym }} {{ '%.0f'|format(conf * 100) }}%{% endfor %}{% endif %}</div>{% endif %}
+        {% if u.symbols %}<div style="color:#888;font-size:0.78rem;">{{ u.symbols|join(', ') }}</div>{% endif %}</td>
+      <td style="white-space:normal;">{{ u.summary }}
+        {% if u.journal_status %}<div style="color:#888;font-size:0.8rem;">{{ u.journal_status }}</div>{% endif %}
+        {% if u.citations %}<div style="font-size:0.78rem;">{% for sym, cite in u.citations|dictsort %}{% if cite.url %}<a href="{{ cite.url }}" target="_blank" rel="noopener">{{ sym }} source: {{ cite.source or 'article' }}</a>{% else %}{{ sym }}: {{ cite.headline }}{% endif %}{% if cite.published_at %} ({{ cite.published_at[:10] }}){% endif %}<br>{% endfor %}</div>{% endif %}</td>
     </tr>
     {% endfor %}
   </table>
@@ -4652,7 +4717,20 @@ def portfolio_detail(portfolio_id: str, notice: Optional[str] = None):
     selector = _portfolio_selector(_all_portfolios_enriched(), f"/portfolios/{portfolio_id}")
     from holdings_timeline import build_timeline
     timeline = build_timeline(p) if p else None
+    # Daily decisions table: merge mid-day checks, close decisions,
+    # recalibration/sweep history, journal entries and the run log so
+    # hold days post a row too (daily_updates.py). Failure-isolated —
+    # the table must never take the portfolio page down.
+    daily_updates = []
+    try:
+        from daily_updates import build_daily_updates
+        daily_updates = build_daily_updates(
+            p, portfolio_store.list_journal_entries(),
+            portfolio_store.get_run_log())
+    except Exception as e:
+        print(f"[web_ui] daily updates table failed: {e}")
     return render_template_string(PORTFOLIO_DETAIL_PAGE, p=p, chart=chart, error=error, timeline=timeline,
+                                  daily_updates=daily_updates,
                                   spy_return=spy_return, active_page="portfolios", selector=selector)
 
 
