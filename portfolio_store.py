@@ -254,6 +254,21 @@ def record_proactive_check(portfolio_id: str, entry: Dict[str, Any], keep: int =
     doc_ref.update({"proactive_checks": checks[-keep:]})
 
 
+def record_daily_update(portfolio_id: str, entry: Dict[str, Any], keep: int = 200) -> None:
+    """Appends one 15:45 close decision (recalibrate_due) — recalibrated,
+    swept, or held because not due — to the portfolio's `daily_updates`,
+    newest last, capped at `keep`. Before this existed the close run
+    recorded no per-portfolio decision, so a hold day left no row in
+    any table (Frank, Dec 24, 2026). One entry per run; the daily
+    table (daily_updates.py) dedupes by date+run when rendering."""
+    doc_ref = _get_client().collection(_COLLECTION).document(portfolio_id)
+    snap = doc_ref.get()
+    if not snap.exists:
+        return
+    updates = (snap.to_dict() or {}).get("daily_updates", []) + [entry]
+    doc_ref.update({"daily_updates": updates[-keep:]})
+
+
 # =============================================================================
 # Phase 1 decision journal + post-mortems (learning.py grades these).
 # One document per decision so grading updates never rewrite a whole
