@@ -137,6 +137,7 @@ if __name__ == "__main__":
         web_ui._SECRET_CACHE.clear()
         web_ui._SECRET_CACHE.update(saved)
     # ...and with the token configured again, the right header works as before.
+    web_ui._scheduled_skip_reason = lambda now=None: None  # weekend/holiday guard: test_weekend_guard.py
     r = c.post("/portfolios/recalibrate_due", headers={"X-Recalibrate-Token": "stub"})
     assert r.status_code == 200 and r.get_json()["checked"] == 1, r.get_data(as_text=True)
     ok("503 with no token and with a token header; nothing traded; restores to working afterwards")

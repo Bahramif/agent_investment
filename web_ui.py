@@ -3612,6 +3612,31 @@ def _log_run(job: str, status: str, detail: str = "") -> None:
         print(f"[web_ui] run log failed ({job}/{status}): {e}")
 
 
+def _scheduled_skip_reason(now=None) -> Optional[str]:
+    """Hard guard for the SCHEDULED endpoints (Frank, Dec 26 2026: daily
+    recalibration shouldn't work during weekends). Cloud Scheduler is
+    already Mon-Fri, but a weekday HOLIDAY still fires it — Dec 25 2026
+    (Christmas) both runs executed and journaled hold decisions against a
+    closed market, because only trading was gated, not evaluation/
+    journaling/grading/daily-update recording. Returns a skip reason when
+    the scheduled run must not evaluate, journal, grade, sweep or trade:
+    weekend (America/New_York), market closed (holiday / early close /
+    outside hours, per the Alpaca clock), or market status unverifiable
+    (fail closed). Manual UI recalibration does not call this — it keeps
+    its own market-open check in recalibrate_portfolio()."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    now = now or datetime.now(timezone.utc)
+    et = now.astimezone(ZoneInfo("America/New_York"))
+    if et.weekday() >= 5:
+        return f"weekend ({et.strftime('%A')} in New York) — scheduled runs are trading days only"
+    try:
+        if not _market_open():
+            return "market closed (holiday or outside trading hours) — scheduled run skipped"
+    except Exception as e:
+        return f"could not verify market hours ({e}) — scheduled run skipped, nothing journaled or traded"
+    return None
+
 @app.route("/healthz")
 @app.route("/health")
 def healthz_route():
@@ -3775,6 +3800,10 @@ def recalibrate_due_route():
         return {"error": "recalibrate token not configured — refusing to run unprotected"}, 503
     if request.headers.get("X-Recalibrate-Token") != expected:
         return {"error": "unauthorized"}, 403
+    skip = _scheduled_skip_reason()
+    if skip:
+        _log_run("meridian-daily-recalibrate", "skipped", skip)
+        return {"status": "skipped", "reason": skip, "checked": 0, "results": []}
     _log_run("meridian-daily-recalibrate", "started")
     due = portfolio_store.list_due_portfolios()
     results = []
@@ -4264,8 +4293,12 @@ def proactive_check_route():
         return {"error": "recalibrate token not configured — refusing to run unprotected"}, 503
     if request.headers.get("X-Recalibrate-Token") != expected:
         return {"error": "unauthorized"}, 403
-    _log_run("meridian-proactive-recal", "started")
     dry_run = request.args.get("dry_run") in ("1", "true", "yes")
+    skip = _scheduled_skip_reason()  # even dry_run records a check entry — no weekend/holiday runs at all
+    if skip:
+        _log_run("meridian-proactive-recal", "skipped", skip)
+        return {"status": "skipped", "reason": skip, "checked": 0, "results": []}
+    _log_run("meridian-proactive-recal", "started")
 
     def recalibrate(pid: str, reason: str, exits: Sequence[str] = ()) -> Dict[str, Any]:
         return recalibrate_portfolio(pid, trigger="proactive", reason=reason, exclude=exits)
