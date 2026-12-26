@@ -77,6 +77,7 @@ def world(news=None, verdict=YES, market_open=True):
         return {s: (news or {}).get(s, []) for s in syms}
     web_ui._headlines_many = many
     web_ui._market_open = lambda: market_open
+    web_ui._scheduled_skip_reason = lambda now=None: None  # weekend/holiday guard: test_weekend_guard.py
     web_ui._daily_closes = lambda syms, start: {}       # no price history unless a scenario sets it
     web_ui._SCORECARD.update(at=-1e9, value=None)    # the harness's fake Secret Manager returns "stub" for ANY secret; default
     # these worlds to "no anthropic-api-key" (absent, checked just now)
