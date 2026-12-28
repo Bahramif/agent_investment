@@ -453,6 +453,12 @@ def _build_recommend_state(selected_sectors: List[str], top_n: int, context: Opt
 # Allows for the agent's own budgets: about 90s of data, then at most 120s of desk
 # scoring and 90s of sector views.
 RECOMMEND_TIMEOUT_S = 360.0
+# The streaming route must never sit silent while a graph node runs: live on
+# Dec 28, 2026 the first node completion took 77s to arrive, so the browser
+# saw an idle EventSource for over a minute (long enough for mobile browsers /
+# proxies to drop it, after which the page silently reset and looked broken).
+# A keep-alive comment every 15s holds the connection open.
+RECOMMEND_STREAM_HEARTBEAT_S = 15.0
 
 
 def recommend(selected_sectors: List[str], top_n: int = TOP_N_TOTAL, context: Optional[Dict[str, Any]] = None) -> dict:
@@ -479,6 +485,7 @@ NODE_LABELS = {
     "freshness_gate": "🕒 Checking data freshness...",
     "portfolio_construction": "🏗️ Constructing portfolio allocation...",
     "risk_check": "🛡️ Running risk checks...",
+    "execute": "✅ Finalizing the recommendation...",
 }
 # forex_analyst/crypto_analyst are hidden from the live progress feed —
 # UniverseConfig currently ships forex=[]/crypto=[] (see vertex_deploy.py's
@@ -1906,12 +1913,17 @@ function selectStock(symbol) {
       }
     };
     es.onerror = function() {
+      // Never fail silently: a dropped connection used to just re-enable the
+      // button with the old recommendation still on screen, which reads as
+      // "the button does nothing".
       es.close();
+      markPriorDone();
+      var li = document.createElement('li');
+      li.textContent = '⚠ Connection lost while the recommendation was running — please press Get Recommendation again.';
+      list.appendChild(li);
+      box.hidden = false;
       btn.disabled = false;
       btn.textContent = 'Get Recommendation';
-      if (!list.querySelector('li')) {
-        box.hidden = true;
-      }
     };
   });
 })();
@@ -2057,22 +2069,53 @@ def recommend_stream():
     top_n = max(1, min(top_n, len(UNIVERSE)))
 
     def generate():
-        thread_id, state = _build_recommend_state(selected, top_n)
-        try:
-            for chunk in _remote_agent.stream_query(thread_id=thread_id, state=state):
-                if not isinstance(chunk, dict):
-                    continue
-                for node_name in chunk.keys():
-                    if node_name in HIDDEN_NODES:
+        # Immediate first event + heartbeats: stream_query() only yields when a
+        # graph node COMPLETES, and data_ingestion alone took 77s live
+        # (Dec 28, 2026) — an idle EventSource that long gets dropped by
+        # browsers/proxies and the button silently reset, looking broken.
+        # The agent run therefore happens on a worker thread feeding a queue,
+        # so this generator can emit a keep-alive comment every
+        # RECOMMEND_STREAM_HEARTBEAT_S and enforce the same overall deadline
+        # recommend() has (stream_query itself has no timeout).
+        import queue
+        import threading
+        import time
+        yield f"data: {json.dumps({'step': '🚀 Starting the recommendation pipeline...', 'node': 'starting'})}\n\n"
+        events: "queue.Queue" = queue.Queue()
+
+        def work():
+            try:
+                thread_id, state = _build_recommend_state(selected, top_n)
+                for chunk in _remote_agent.stream_query(thread_id=thread_id, state=state):
+                    if not isinstance(chunk, dict):
                         continue
-                    label = NODE_LABELS.get(node_name, f"Running {node_name}...")
-                    yield f"data: {json.dumps({'step': label, 'node': node_name})}\n\n"
-            final_state = _call_with_timeout(_remote_agent.get_final_state, thread_id=thread_id, timeout=60.0)
-            enrich(_finish_recommendation(final_state), selected, capital)   # populates _LAST_CONTEXT
-            _LAST_CONTEXT["top_n"] = top_n           # the launch form must carry THIS, not the default
-            yield f"data: {json.dumps({'done': True})}\n\n"
-        except Exception as e:
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                    for node_name in chunk.keys():
+                        if node_name in HIDDEN_NODES:
+                            continue
+                        label = NODE_LABELS.get(node_name, f"Running {node_name}...")
+                        events.put(("data", {"step": label, "node": node_name}))
+                final_state = _call_with_timeout(_remote_agent.get_final_state, thread_id=thread_id, timeout=60.0)
+                enrich(_finish_recommendation(final_state), selected, capital)   # populates _LAST_CONTEXT
+                _LAST_CONTEXT["top_n"] = top_n           # the launch form must carry THIS, not the default
+                events.put(("data", {"done": True}))
+            except Exception as e:
+                events.put(("data", {"error": str(e)}))
+
+        threading.Thread(target=work, daemon=True).start()
+        deadline = time.monotonic() + RECOMMEND_TIMEOUT_S
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                yield f"data: {json.dumps({'error': f'Recommendation did not finish within {RECOMMEND_TIMEOUT_S:.0f}s — please try again.'})}\n\n"
+                return
+            try:
+                kind, payload = events.get(timeout=min(RECOMMEND_STREAM_HEARTBEAT_S, remaining))
+            except queue.Empty:
+                yield ": keep-alive\n\n"
+                continue
+            yield f"data: {json.dumps(payload)}\n\n"
+            if payload.get("done") or payload.get("error"):
+                return
 
     return Response(stream_with_context(generate()), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
